@@ -1,0 +1,406 @@
+namespace bdtg
+
+pub struct FileGlob { pub glob: str, pub fold: bool }
+
+pub struct LabelConf { pub name: u32, pub primary: bool, pub message: Option<str> }
+
+/// One rule from a rule file, ready to run.
+pub struct RuleConf {
+    pub info: RuleInfo
+    pub lang: u32
+    pub set: RuleSet
+    pub core: u32
+    pub transforms: Vec<Trans>
+    pub rewriters: Vec<Rewriter>
+    pub fixes: Vec<Fix>
+    pub message: Template
+    pub labels: Option<Vec<LabelConf>>
+    pub files: Option<Vec<FileGlob>>
+    pub ignores: Option<Vec<FileGlob>>
+    /// Every match contains one of these; `.None` when that cannot be guaranteed.
+    pub literals: Option<Vec<Vec<u8>>>
+}
+
+/// A parsed utility file, compiled again into each rule that may use it.
+pub struct UtilDoc { pub doc: yaml.Doc, pub root: yaml.NodeId, pub id: str, pub lang: u32, pub args: Vec<str> }
+
+pub fn parse_severity(s: str) -> Option<Severity> {
+    match s { "hint" => .Some(.Hint), "info" => .Some(.Info), "warning" => .Some(.Warning), "error" => .Some(.Error), "off" => .Some(.Off), _ => .None }
+}
+
+/// Order used by `--min-severity`; `off` is lowest.
+pub fn severity_rank(s: Severity) -> u8 { match s { .Off => 0, .Hint => 1, .Info => 2, .Warning => 3, .Error => 4 } }
+
+/// A YAML value as compact JSON.
+priv fn yaml_json(d: yaml.Doc, id: yaml.NodeId, mut out: std.bytes.Bytes) fails { RuleError } {
+    let r = d.resolve(id) ?? id
+    match d.kind(r) {
+        .Map => {
+            out.push_byte('{')
+            let first = true
+            for p in yaml_pairs(d, r, "metadata")? {
+                if !first { out.push_byte(',') }
+                first = false
+                push_json_str(mut out, std.bytes.of_str(p.0))
+                out.push_byte(':')
+                yaml_json(d, p.1, mut out)?
+            }
+            out.push_byte('}')
+        }
+        .Seq => {
+            out.push_byte('[')
+            let first = true
+            for c in yaml_items(d, r, "metadata")? { if !first { out.push_byte(',') }; first = false; yaml_json(d, c, mut out)? }
+            out.push_byte(']')
+        }
+        _ => {
+            if d.is_null(r) { out.push_str("null") } else if d.as_bool(r) is .Some(b) { out.push_str(if b { "true" } else { "false" }) }
+            else if d.as_i64(r) is .Some(n) { out.push_i64(n) } else if d.as_f64(r) is .Some(x) { out.push_str("$x") }
+            else { push_json_str(mut out, std.bytes.of_str(yaml_text(d, r, "metadata")?)) }
+        }
+    }
+}
+
+// ---- Checks that every variable and utility exists ------------------------------------------------
+
+/// Variables rule `r` can bind, added to `out`.
+priv fn RuleSet.defined(rs: RuleSet, r: u32, mut out: Vec<u32>) {
+    let n = rs.nodes[r.to_u64()]
+    if n.tag == .Pattern {
+        for g in rs.patterns[n.data.to_u64()].goals { if g.tag is .Capture | .MultiCapture { if !out.contains(g.name) { out.push(g.name) } } }
+    }
+    for k in n.kids { rs.defined(k, mut out) }
+    if n.stop == .Rule { rs.defined(n.stop_rule, mut out) }
+}
+
+priv fn RuleSet.verify(rs: RuleSet, r: u32) fails { RuleError } {
+    let n = rs.nodes[r.to_u64()]
+    if n.tag == .Matches {
+        let id = rs.names.list[n.data.to_u64()].clone()
+        let .Some(u) = rs.find_util(n.data) else { fail caused("Rule contains invalid matches reference.", rule_error("Rule `$id` is not defined.")) }
+        if rs.utils[u.to_u64()].params.len() > 0 { fail caused("Rule contains invalid utils.", rule_error("Utility `$id` requires arguments and cannot be used as `matches: $id`.")) }
+    }
+    for k in n.kids { rs.verify(k)? }
+    if n.stop == .Rule { rs.verify(n.stop_rule)? }
+}
+
+/// Literals of which every match of `r` contains at least one. Conservative: `.None` when unsure.
+priv fn RuleSet.required(rs: RuleSet, r: u32, depth: u32) -> Option<Vec<Vec<u8>>> {
+    if depth > 12 { return .None }
+    let n = rs.nodes[r.to_u64()]
+    match n.tag {
+        .Pattern => {
+            let p = rs.patterns[n.data.to_u64()]
+            if p.strictness == .Signature { return .None }
+            let best: Vec<u8> = []
+            // Anonymous tokens may be skipped or matched by kind alone, so only named text counts.
+            for g in p.goals { if g.tag == .Terminal && g.named && (g.text_end - g.text_start).to_u64() > best.len() { best = p.text.slice(g.text_start.to_u64(), g.text_end.to_u64()) } }
+            if best.is_empty() { .None } else { .Some([best]) }
+        }
+        .All => {
+            let best: Option<Vec<Vec<u8>>> = .None
+            for k in n.kids {
+                let .Some(c) = rs.required(k, depth + 1) else { continue }
+                if best is .Some(b) { if c.len() < b.len() || (c.len() == b.len() && c[0].len() > b[0].len()) { best = .Some(c) } } else { best = .Some(c) }
+            }
+            best
+        }
+        .Any => {
+            let out: Vec<Vec<u8>> = []
+            for k in n.kids { for c in rs.required(k, depth + 1) ?? return .None { out.push(c.clone()) } }
+            if out.is_empty() || out.len() > 16 { .None } else { .Some(out) }
+        }
+        .Inside | .Has | .Precedes | .Follows => rs.required(n.kids[0], depth + 1),
+        .Matches | .Call => rs.required(rs.utils[(rs.find_util(n.data) ?? return .None).to_u64()].root, depth + 1),
+        _ => .None,
+    }
+}
+
+// ---- Compiling a rule ---------------------------------------------------------------------------
+
+/// Utilities `id` needs before it can be compiled. Relational rules may refer to later ones.
+priv fn direct_refs(d: yaml.Doc, id: yaml.NodeId, mut out: Vec<str>) {
+    let pairs = yaml_pairs(d, id, "rule") ?? return
+    for p in pairs {
+        match p.0 {
+            "matches" => {
+                let r = d.resolve(p.1) ?? p.1
+                if d.kind(r) is .Map {
+                    for call in yaml_pairs(d, r, "matches") ?? [] {
+                        out.push(call.0.clone())
+                        for a in yaml_pairs(d, call.1, "matches") ?? [] { direct_refs(d, a.1, mut out) }
+                    }
+                } else if d.as_str(r) is .Some(s) { out.push(s) }
+            }
+            "all" | "any" => { for c in yaml_items(d, p.1, "rule") ?? [] { direct_refs(d, c, mut out) } }
+            "not" => { direct_refs(d, p.1, mut out) }
+            _ => {}
+        }
+    }
+}
+
+/// Order `names` so each comes after what it refers to.
+priv fn dependency_order(names: Vec<str>, refs: Vec<Vec<str>>) -> Vec<u64> fails { RuleError } {
+    let out: Vec<u64> = []
+    let done = Vec.filled<bool>(names.len(), false)
+    while out.len() < names.len() {
+        let before = out.len()
+        let stuck: u64 = 0
+        for i in 0..names.len() {
+            if done[i] { continue }
+            let ready = true
+            for j in 0..names.len() { if !done[j] && refs[i].contains(names[j]) { ready = false } }
+            if ready { done[i] = true; out.push(i) } else { stuck = i }
+        }
+        if out.len() == before { fail caused("Rule contains invalid matches reference.", rule_error("Rule `${names[stuck]}` has a cyclic dependency in its `matches` sub-rule.")) }
+    }
+    out
+}
+
+priv fn RuleSet.add_locals(mut rs: RuleSet, d: yaml.Doc, f: Fields) needs { TreeSitter } fails { RuleError } {
+    let .Some(utils) = f.get("utils") else { return }
+    let pairs = yaml_pairs(d, utils, "utils")?
+    let names: Vec<str> = []
+    let refs: Vec<Vec<str>> = []
+    for p in pairs { names.push(p.0.clone()); let r: Vec<str> = []; direct_refs(d, p.1, mut r); refs.push(r) }
+    for i in dependency_order(names, refs)? {
+        let root = rs.yaml_rule(d, pairs[i].1)?
+        let name = rs.names.intern(names[i])
+        rs.utils.push(Util { name: name, root: root, core: NO_NODE, params: [], global: false })
+    }
+}
+
+/// Compile `utils`, `rule` and `constraints` into a core.
+pub fn RuleSet.add_core(mut rs: RuleSet, d: yaml.Doc, f: Fields) -> u32 needs { TreeSitter } fails { RuleError } {
+    rs.add_locals(d, f) catch { RuleError { chain } => fail caused("`utils` is not configured correctly.", RuleError { chain }) }
+    let root = rs.yaml_rule(d, f.get("rule") ?? fail rule_error("missing field `rule`")) catch { RuleError { chain } => fail caused("`rule` is not configured correctly.", RuleError { chain }) }
+    let cons: Vec<(u32, u32)> = []
+    if f.get("constraints") is .Some(c) {
+        for p in yaml_pairs(d, c, "constraints")? {
+            let k = rs.yaml_rule(d, p.1) catch { RuleError { chain } => fail caused("`constraints` is not configured correctly.", RuleError { chain }) }
+            cons.push((rs.names.intern(p.0), k))
+        }
+    }
+    let kinds = rs.nodes[root.to_u64()].kinds.clone()
+    rs.cores.push(Core { root: root, constraints: cons, kinds: kinds, utils: [] })
+    (rs.cores.len() - 1).to_u32()
+}
+
+pub fn RuleSet.add_transforms(mut rs: RuleSet, d: yaml.Doc, f: Fields) -> Vec<Trans> fails { RuleError } {
+    let .Some(t) = f.get("transform") else { return [] }
+    let out: Vec<Trans> = []
+    for p in yaml_pairs(d, t, "transform")? { out.push(rs.yaml_transform(d, p.0, p.1)?) }
+    order_transforms(out, rs.names)?
+}
+
+priv fn RuleSet.add_fix(mut rs: RuleSet, d: yaml.Doc, id: yaml.NodeId) -> Fix needs { TreeSitter } fails { RuleError } {
+    let r = d.resolve(id) ?? id
+    if !(d.kind(r) is .Map) { return Fix { title: .None, template: Template.compile(yaml_text(d, r, "fix")?, mut rs.names), start: .None, end: .None } }
+    let f = Fields { pairs: yaml_pairs(d, r, "fix")? }
+    let text = yaml_text(d, f.get("template") ?? fail rule_error("missing field `template`"), "template")?
+    // Searching backwards from the match is what `follows` does, and forwards is `precedes`.
+    let start: Option<u32> = if f.get("expandStart") is .Some(e) { .Some(rs.yaml_relation(.Follows, d, e)?) } else { .None }
+    let end: Option<u32> = if f.get("expandEnd") is .Some(e) { .Some(rs.yaml_relation(.Precedes, d, e)?) } else { .None }
+    let title: Option<str> = if f.get("title") is .Some(e) { .Some(yaml_text(d, e, "title")?) } else { .None }
+    Fix { title: title, template: Template.compile(text, mut rs.names), start: start, end: end }
+}
+
+priv fn RuleSet.add_fixes(mut rs: RuleSet, d: yaml.Doc, f: Fields) -> Vec<Fix> needs { TreeSitter } fails { RuleError } {
+    let out: Vec<Fix> = []
+    let .Some(id) = f.get("fix") else { return out }
+    let r = d.resolve(id) ?? id
+    if !(d.kind(r) is .Seq) { out.push(rs.add_fix(d, r)?); return out }
+    for c in yaml_items(d, r, "fix")? {
+        let one = rs.add_fix(d, c)?
+        if one.title.is_none() { fail rule_error("Fix list item must have a title.") }
+        out.push(one)
+    }
+    out
+}
+
+/// Check variables used by constraints, transforms and fixes. Returns all that are defined.
+pub fn RuleSet.check_vars(rs: RuleSet, core: u32, ts: Vec<Trans>, fixes: Vec<Fix>, outer: Vec<u32>) -> Vec<u32> fails { RuleError } {
+    let c = rs.cores[core.to_u64()]
+    let vars: Vec<u32> = []
+    rs.defined(c.root, mut vars)
+    for u in rs.utils { if !u.global { rs.defined(u.root, mut vars) } }
+    for k in c.constraints { rs.defined(k.1, mut vars) }
+    for k in c.constraints { if !vars.contains(k.0) { fail rule_error("Undefined meta var `${rs.names.list[k.0.to_u64()]}` used in `constraints`.") } }
+    for t in ts {
+        if vars.contains(t.name) { fail caused("`transform` is not configured correctly.", rule_error("Transform var `${rs.names.list[t.name.to_u64()]}` has already defined.")) }
+        vars.push(t.name)
+    }
+    for t in ts { if !vars.contains(t.source) { fail rule_error("Undefined meta var `${rs.names.list[t.source.to_u64()]}` used in `transform`.") } }
+    let all = vars.clone()
+    for v in outer { all.push(v) }
+    for f in fixes { for p in f.template.parts { if p.name is .Some(n) { if !all.contains(n) { fail rule_error("Undefined meta var `${rs.names.list[n.to_u64()]}` used in `fix`.") } } } }
+    vars
+}
+
+priv fn yaml_globs(d: yaml.Doc, f: Fields, key: str) -> Option<Vec<FileGlob>> fails { RuleError } {
+    let .Some(id) = f.get(key) else { return .None }
+    let out: Vec<FileGlob> = []
+    for c in yaml_items(d, id, key)? {
+        let r = d.resolve(c) ?? c
+        if d.kind(r) is .Map {
+            let g = Fields { pairs: yaml_pairs(d, r, key)? }
+            out.push(FileGlob { glob: yaml_text(d, g.get("glob") ?? fail rule_error("missing field `glob`"), "glob")?, fold: if g.get("caseInsensitive") is .Some(b) { d.as_bool(b) ?? false } else { false } })
+        } else { out.push(FileGlob { glob: yaml_text(d, r, key)?, fold: false }) }
+    }
+    .Some(out)
+}
+
+priv fn opt_text(d: yaml.Doc, f: Fields, key: str) -> Option<str> fails { RuleError } {
+    if f.get(key) is .Some(v) { if d.is_null(v) { .None } else { .Some(yaml_text(d, v, key)?) } } else { .None }
+}
+
+priv fn compile_rule(d: yaml.Doc, root: yaml.NodeId, langs: Vec<LangDef>, utils: Vec<UtilDoc>) -> RuleConf needs { TreeSitter } fails { RuleError } {
+    let f = Fields { pairs: yaml_pairs(d, root, "rule config")? }
+    for p in f.pairs {
+        if !(p.0 is "id" | "language" | "rule" | "constraints" | "utils" | "transform" | "fix" | "rewriters" | "message" | "note" | "severity" | "labels" | "files" | "ignores" | "url" | "metadata") {
+            fail rule_error("unknown field `${p.0}`")
+        }
+    }
+    let lname = yaml_text(d, f.get("language") ?? fail rule_error("missing field `language`"), "language")?
+    let lang = lang_of_name(langs, lname) ?? fail rule_error("$lname is not supported!")
+    let rs = RuleSet.new(lang, langs[lang.to_u64()].expando)
+    for u in utils {
+        if u.lang != lang { continue }
+        rs.add_global(u)?
+    }
+    let core = rs.add_core(d, f)?
+    let ts = rs.add_transforms(d, f) catch { RuleError { chain } => fail caused("`transform` is not configured correctly.", RuleError { chain }) }
+    rs.verify(rs.cores[core.to_u64()].root) catch { RuleError { chain } => fail caused("`rule` is not configured correctly.", RuleError { chain }) }
+    for k in rs.cores[core.to_u64()].constraints.clone() { rs.verify(k.1)? }
+    let vars = rs.check_vars(core, ts, [], [])?
+    let rewriters: Vec<Rewriter> = []
+    if f.get("rewriters") is .Some(list) {
+        for r in yaml_items(d, list, "rewriters")? {
+            let rf = Fields { pairs: yaml_pairs(d, r, "rewriters")? }
+            let id = yaml_text(d, rf.get("id") ?? fail rule_error("missing field `id`"), "id")?
+            rewriters.push(rs.add_rewriter(d, rf, id, vars) catch { RuleError { chain } => fail caused("Rewriter `$id` has invalid configuration.", RuleError { chain }) })
+        }
+    }
+    let used = ts.clone()
+    for r in rewriters { for t in r.transforms { used.push(t.clone()) } }
+    for t in used {
+        if t.op is .Rewrite { rewriters: ids, .. } {
+            for id in ids {
+                let found = false
+                for r in rewriters { if r.id == id { found = true } }
+                if !found { fail rule_error("Undefined rewriter `$id` used in transform.") }
+            }
+        }
+    }
+    if rs.cores[core.to_u64()].kinds.any { fail rule_error("Rule must specify a set of AST kinds to match. Try adding `kind` rule.") }
+    let fixes = rs.add_fixes(d, f) catch { RuleError { chain } => fail caused("`fix` pattern is invalid.", RuleError { chain }) }
+    let _ = rs.check_vars(core, ts, fixes, [])?
+    let message = Template.compile(opt_text(d, f, "message")? ?? "", mut rs.names)
+    let labels: Option<Vec<LabelConf>> = .None
+    if f.get("labels") is .Some(l) {
+        let out: Vec<LabelConf> = []
+        for p in yaml_pairs(d, l, "labels")? {
+            let name = rs.names.intern(p.0)
+            let trans = false
+            for t in ts { if t.name == name { trans = true } }
+            if trans || !vars.contains(name) { fail rule_error("Label meta-variable `${p.0}` must be defined in `rule` or `constraints`.") }
+            let lf = Fields { pairs: yaml_pairs(d, p.1, "labels")? }
+            let style = yaml_text(d, lf.get("style") ?? fail rule_error("missing field `style`"), "style")?
+            if !(style is "primary" | "secondary") { fail rule_error("unknown variant `$style`, expected `primary` or `secondary`") }
+            out.push(LabelConf { name: name, primary: style == "primary", message: opt_text(d, lf, "message")? })
+        }
+        labels = .Some(out)
+    }
+    let meta: Option<str> = .None
+    if f.get("metadata") is .Some(m) { let b = std.bytes.Bytes.new(); yaml_json(d, m, mut b)?; meta = .Some(b.to_str() ?? "") }
+    let sev = opt_text(d, f, "severity")? ?? "hint"
+    let info = RuleInfo {
+        id: opt_text(d, f, "id")? ?? "", severity: parse_severity(sev) ?? fail rule_error("unknown variant `$sev`, expected one of `off`, `hint`, `info`, `warning`, `error`"),
+        note: opt_text(d, f, "note")?, url: opt_text(d, f, "url")?, metadata_json: meta,
+    }
+    let literals = rs.required(rs.cores[core.to_u64()].root, 0)
+    RuleConf {
+        info: info, lang: lang, core: core, transforms: ts, rewriters: rewriters, fixes: fixes, message: message, labels: labels,
+        files: yaml_globs(d, f, "files")?, ignores: yaml_globs(d, f, "ignores")?, literals: literals, set: move rs,
+    }
+}
+
+pub fn RuleSet.add_rewriter(mut rs: RuleSet, d: yaml.Doc, f: Fields, id: str, outer: Vec<u32>) -> Rewriter needs { TreeSitter } fails { RuleError } {
+    let core = rs.add_core(d, f)?
+    rs.verify(rs.cores[core.to_u64()].root)?
+    let ts = rs.add_transforms(d, f)?
+    let fixes = rs.add_fixes(d, f)?
+    if fixes.is_empty() { fail rule_error("Rewriter rule must have `fix`.") }
+    let _ = rs.check_vars(core, ts, fixes, outer)?
+    Rewriter { id: id.clone(), core: core, transforms: ts, fix: fixes[0].clone() }
+}
+
+priv fn RuleSet.add_global(mut rs: RuleSet, u: UtilDoc) needs { TreeSitter } fails { RuleError } {
+    let params: Vec<u32> = []
+    for a in u.args { params.push(rs.names.intern(a)) }
+    rs.params = params.clone()
+    let kept = rs.utils.len()
+    let core = rs.add_core(u.doc, Fields { pairs: yaml_pairs(u.doc, u.root, "util")? })?
+    rs.params = []
+    // A utility's own local utilities are resolved by name, so give them names nothing else can use.
+    for i in kept..rs.utils.len() { rs.rename_local(i, "${u.id} ${rs.names.list[rs.utils[i].name.to_u64()]}", kept) }
+    let name = rs.names.intern(u.id)
+    rs.utils.push(Util { name: name, root: rs.cores[core.to_u64()].root, core: core, params: params, global: true })
+}
+
+priv fn RuleSet.rename_local(mut rs: RuleSet, i: u64, name: str, _from: u64) {
+    let old = rs.utils[i].name
+    let new = rs.names.intern(name)
+    rs.utils[i].name = new
+    rs.utils[i].global = false
+    for n in 0..rs.nodes.len() {
+        // Nodes compiled before this utility cannot refer to it.
+        if rs.nodes[n].tag == .Matches && rs.nodes[n].data == old && rs.find_util(old).is_none() { rs.nodes[n].data = new }
+    }
+}
+
+priv fn yaml_failure(e: yaml.Error) -> RuleError { caused("Fail to parse yaml as RuleConfig", rule_error("${e.msg} at line ${e.line}, column ${e.col}")) }
+
+/// Compile every document in a rule file.
+pub fn parse_rules(text: str, langs: Vec<LangDef>, utils: Vec<UtilDoc>) -> Vec<RuleConf> needs { TreeSitter } fails { RuleError } {
+    let d = match try yaml.parse_all(text) { .Ok(d) => d, .Err(e) => fail yaml_failure(e) }
+    let out: Vec<RuleConf> = []
+    for i in 0..d.doc_count() {
+        let .Some(root) = d.doc_root(i) else { continue }
+        if d.is_null(root) { continue }
+        out.push(compile_rule(d, root, langs, utils)?)
+    }
+    out
+}
+
+/// Parse utility files, order them by dependency, and check that they compile.
+pub fn parse_utils(texts: Vec<str>, langs: Vec<LangDef>) -> Vec<UtilDoc> needs { TreeSitter } fails { RuleError } {
+    let raw: Vec<UtilDoc> = []
+    let names: Vec<str> = []
+    let refs: Vec<Vec<str>> = []
+    for text in texts {
+        let d = match try yaml.parse(text) { .Ok(d) => d, .Err(e) => fail yaml_failure(e) }
+        let root = d.root_id() ?? fail rule_error("missing field `id`")
+        let f = Fields { pairs: yaml_pairs(d, root, "util")? }
+        let id = yaml_text(d, f.get("id") ?? fail rule_error("missing field `id`"), "id")?
+        for c in ["(", ")", ",", "="] { if id.contains(c) { fail call_error("Utility id `$id` contains reserved characters.") } }
+        if names.contains(id) { fail caused("Rule contains invalid matches reference.", rule_error("Duplicate rule id `$id` is found.")) }
+        let lname = yaml_text(d, f.get("language") ?? fail rule_error("missing field `language`"), "language")?
+        let args = if f.get("arguments") is .Some(a) { yaml_strs(d, a, "arguments")? } else { [] }
+        let used: Vec<str> = []
+        if f.get("rule") is .Some(r) { direct_refs(d, r, mut used) }
+        for key in ["constraints", "utils"] { if f.get(key) is .Some(m) { for p in yaml_pairs(d, m, key)? { direct_refs(d, p.1, mut used) } } }
+        let deps: Vec<str> = []
+        for u in used { if !args.contains(u) { deps.push(u.clone()) } }
+        refs.push(deps)
+        names.push(id.clone())
+        raw.push(UtilDoc { root: root, id: id, lang: lang_of_name(langs, lname) ?? fail rule_error("$lname is not supported!"), args: args, doc: move d })
+    }
+    let out: Vec<UtilDoc> = []
+    for i in dependency_order(names, refs)? { out.push(raw[i].clone()) }
+    for l in 0..langs.len() {
+        let rs = RuleSet.new(l.to_u32(), langs[l].expando)
+        for u in out { if u.lang.to_u64() == l { rs.add_global(u)? } }
+    }
+    out
+}

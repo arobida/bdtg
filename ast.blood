@@ -1,0 +1,69 @@
+namespace bdtg
+
+/// The C shim in `csrc/shim.c`: parse one buffer on this thread, then copy the flattened tree out.
+/// Shareable: parse state is thread-local, and `load` runs only at single-threaded startup.
+shareable extern service TreeSitter {
+    fn parse(lang: u32, src: [u8], ranges: [u32]) -> u64 = "bsg_parse"
+    fn take(mut dst: [Node]) = "bsg_take"
+    fn sexp(lang: u32, src: [u8], mut dst: [u8]) -> u64 = "bsg_sexp"
+    fn load(path: std.ffi.CStr, symbol: std.ffi.CStr) -> u32 = "bsg_load"
+    fn kind_count(lang: u32) -> u32 = "bsg_kind_count"
+    fn field_count(lang: u32) -> u32 = "bsg_field_count"
+    fn kind_type(lang: u32, id: u32) -> u32 = "bsg_kind_type"
+    fn kind_id(lang: u32, name: [u8], named: bool) -> u32 = "bsg_kind_id"
+    fn field_id(lang: u32, name: [u8]) -> u32 = "bsg_field_id"
+    fn kind_name(lang: u32, id: u32, mut dst: [u8]) -> u32 = "bsg_kind_name"
+    fn field_name(lang: u32, id: u32, mut dst: [u8]) -> u32 = "bsg_field_name"
+}
+
+pub const NAMED: u16 = 1
+pub const EXTRA: u16 = 2
+pub const ERROR: u16 = 4
+pub const MISSING: u16 = 8
+pub const HAS_ERROR: u16 = 16
+/// Parent of the root node.
+pub const NO_NODE: u32 = 4294967295
+
+/// One visible syntax node in preorder. Layout is shared with `BsgNode` in `csrc/shim.c`.
+/// Children of node `i`: start at `i + 1`, step with `next`, stop at `nodes[i].next`.
+@repr(C) @derive(Copy)
+pub struct Node {
+    pub start: u32
+    pub end: u32
+    pub parent: u32
+    /// Preorder index just past this subtree, so also the next sibling when one exists.
+    pub next: u32
+    pub kind: u16
+    pub field: u16
+    pub flags: u16
+    pub pad: u16
+    pub children: u32
+    pub pad2: u32
+}
+
+/// A parsed file. `nodes[0]` is the root; `nodes` is empty when tree-sitter gave up.
+pub struct Tree {
+    pub lang: u32
+    pub src: Vec<u8>
+    pub nodes: Vec<Node>
+}
+
+/// Parse `src`. Non-empty `ranges` (six `u32` each, see `bsg_parse`) restricts parsing to injections.
+pub fn parse(lang: u32, move src: Vec<u8>, ranges: [u32]) -> Tree needs { TreeSitter } {
+    let n = TreeSitter.parse(lang, src, ranges)
+    let nodes = Vec.filled<Node>(n, Node { start: 0, end: 0, parent: 0, next: 0, kind: 0, field: 0, flags: 0, pad: 0, children: 0, pad2: 0 })
+    TreeSitter.take(mut nodes)
+    Tree { lang: lang, src: move src, nodes: move nodes }
+}
+
+/// A language's names. Built-ins come from `builtin_langs`; the config may append custom ones.
+pub struct LangDef {
+    pub name: str
+    pub aliases: Vec<str>
+    pub extensions: Vec<str>
+    /// Replaces `$` in patterns for languages where `$VAR` is not an identifier.
+    pub expando: str
+    /// File name patterns from `languageGlobs`; they win over extensions.
+    pub globs: Vec<str> = []
+    pub injections: Vec<InjectionRule> = []
+}

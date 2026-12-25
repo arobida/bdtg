@@ -1,0 +1,30 @@
+namespace bdtg
+
+test "long cursor jumps agree with walking" {
+    let text = ""
+    for i in 0..400 { for _k in 0..i % 13 { text.push("é") }; text.push("\n") }
+    let src = std.bytes.of_str(text)
+    let far = Cursor.new()
+    for to in [src.len(), 0, 3000, 2999, 1200, src.len() - 1, 700, 5000] {
+        far.seek(src, to)
+        let line: u64 = 0
+        let start: u64 = 0
+        for i in 0..to { if src[i] == '\n' { line += 1; start = i + 1 } }
+        assert far.line == line
+        assert far.line_start == start
+    }
+}
+
+test "json escapes at every offset" {
+    for pad in 0..17 {
+        for c in ["\"", "\\", "\n", "\x01", "é", " "] {
+            let s = ""
+            for _k in 0..pad { s.push("a") }
+            s.push(c)
+            s.push("0123456789")
+            let out = std.bytes.Bytes.new()
+            push_json_str(mut out, std.bytes.of_str(s))
+            assert std.json.decode<str>(out.to_str()?)? == s
+        }
+    }
+}

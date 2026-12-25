@@ -1,0 +1,628 @@
+namespace bdtg
+
+@derive(Copy, Eq)
+pub enum Report { Rich, Medium, Short }
+
+pub enum ScanOutput { Text(Report), Files, Json(JsonStyle), Github, Sarif }
+
+pub struct Overrides {
+    /// Severity for one rule id, or for all rules when the id is empty.
+    pub by_id: Vec<(str, Severity)>
+    pub filter: Option<str>
+    pub min: Severity
+}
+
+pub struct ScanArgs {
+    pub rule: Option<str>
+    pub inline_rules: Option<str>
+    pub config: Option<str>
+    pub allow_native: Option<bool>
+    pub overrides: Overrides
+    pub input: Input
+    pub interactive: bool
+    pub output: ScanOutput
+    pub include_metadata: bool
+    pub update_all: bool
+    pub color: bool
+    pub before: u64
+    pub after: u64
+    pub max_results: Option<u64>
+}
+
+/// Findings of one rule in one file. `rule` indexes the scan's rules.
+priv struct Hits { pub rule: u64, pub found: Vec<Found> }
+
+/// An `ast-grep-ignore` comment. `line` is the line it silences, or `u64.MAX` for the whole file.
+priv struct Suppression { pub node: u32, pub line: u64, pub ids: Option<Vec<str>>, pub used: bool }
+
+pub fn Overrides.severity(o: Overrides, id: str, dflt: Severity) -> Severity {
+    let out = dflt
+    let exact = false
+    for p in o.by_id {
+        if p.0 == id { out = p.1; exact = true } else if p.0.is_empty() && !exact { out = p.1 }
+    }
+    if severity_rank(out) < severity_rank(o.min) { .Off } else { out }
+}
+
+// ---- Loading ------------------------------------------------------------------------------------
+
+/// A command failure printed like ast-grep's: title, help, optional link and causes.
+pub struct Failure { pub title: str, pub help: str, pub link: str, pub chain: Vec<str>, pub code: u8 }
+
+pub fn Failure.print(f: Failure) needs { std.sys.Stdio } {
+    let out = "Error: ${f.title}\nHelp: ${f.help}\n"
+    if !f.link.is_empty() { out.push("See also: https://ast-grep.github.io${f.link}\n") }
+    if f.chain.len() > 0 {
+        out.push("\n✖ Caused by\n")
+        for m in f.chain { out.push("╰▻ $m\n") }
+    }
+    std.sys.Stdio.eprintln(out)
+}
+
+pub struct Project { pub file: str, pub dir: str, pub rule_dirs: Vec<str>, pub util_dirs: Vec<str>, pub no_ignore: Vec<str>, pub tests: Vec<(str, str)>, pub outline: Vec<str> }
+
+pub fn no_project() -> Failure {
+    Failure { title: "No ast-grep project configuration is found.", help: "You need to create an ast-grep project for this command. Try `ast-grep new` to create one.", link: "/guide/scan-project.html", chain: [], code: 3 }
+}
+
+pub fn config_failure(chain: Vec<str>) -> Failure {
+    Failure { title: "Cannot parse configuration", help: "The sgconfig.yml is not a valid configuration file. Please refer to doc and fix the error.", link: "/reference/sgconfig.html", chain: chain.clone(), code: 8 }
+}
+
+/// Load `sgconfig.yml`, given explicitly or found in `cwd` or above. `.None` when there is none.
+pub fn load_project(explicit: Option<str>, cwd: str) -> Option<Project> needs { std.sys.Fs } fails { Failure } {
+    let path: Option<str> = explicit.clone()
+    let dir = cwd.clone()
+    while path.is_none() {
+        for name in ["sgconfig.yml", "sgconfig.yaml"] {
+            let p = std.path.join(dir, name)
+            if path.is_none() && (std.sys.Fs.exists(p) ?? false) { path = .Some(p) }
+        }
+        if path.is_some() { break }
+        dir = std.path.parent(dir) ?? break
+    }
+    let .Some(file) = path else { return .None }
+    let text = std.sys.Fs.read_text(file) ?? fail Failure { title: "Cannot read configuration.", help: "Please add an sgconfig.yml configuration file in the project root to run the scan command.", link: "/guide/rule-config.html", chain: ["No such file or directory (os error 2)"], code: 6 }
+    let d = match try yaml.parse(text) { .Ok(d) => d, .Err(e) => fail config_failure([e.msg.clone()]) }
+    let home = if file.starts_with("/") { std.path.parent(file) ?? "/" } else { std.path.normalize(std.path.join(cwd, std.path.parent(file) ?? ".")) }
+    let full = if file.starts_with("/") { file.clone() } else { std.path.normalize(std.path.join(cwd, file)) }
+    let out = Project { file: full, dir: home, rule_dirs: [], util_dirs: [], no_ignore: [], tests: [], outline: [] }
+    let root = d.root_id() ?? return .Some(out)
+    if d.is_null(root) { return .Some(out) }
+    try {
+        let f = Fields { pairs: yaml_pairs(d, root, "sgconfig")? }
+        if f.get("ruleDirs") is .Some(v) { out.rule_dirs = yaml_strs(d, v, "ruleDirs")? }
+        if f.get("utilDirs") is .Some(v) { out.util_dirs = yaml_strs(d, v, "utilDirs")? }
+        if f.get("testConfigs") is .Some(v) {
+            for t in yaml_items(d, v, "testConfigs")? {
+                let g = Fields { pairs: yaml_pairs(d, t, "testConfigs")? }
+                let snap = if g.get("snapshotDir") is .Some(x) { yaml_text(d, x, "snapshotDir")? } else { "__snapshots__" }
+                out.tests.push((yaml_text(d, g.get("testDir") ?? fail rule_error("missing field `testDir`"), "testDir")?, snap))
+            }
+        }
+        if f.get("outlineRules") is .Some(v) { for r in yaml_pairs(d, v, "outlineRules")? { out.outline.push(yaml_text(d, r.1, "outlineRules")?) } }
+        if f.get("noIgnore") is .Some(v) { out.no_ignore = yaml_strs(d, v, "noIgnore")? }
+    } catch { RuleError { chain } => fail config_failure(chain) }
+    .Some(out)
+}
+
+priv fn yaml_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let opts = walk.Options.new([root.clone()])
+    opts.ignore.no_ignore_parent = true
+    let w = walk.Walk.new(opts)
+    let out: Vec<str> = []
+    while w.next() is .Some(e) { if e.kind is .File && (e.path.ends_with(".yml") || e.path.ends_with(".yaml")) { out.push(e.path.clone()) } }
+    out
+}
+
+priv fn load_utils(p: Option<Project>, langs: Vec<LangDef>) -> Vec<UtilDoc> needs { TreeSitter, std.sys.Fs } fails { Failure } {
+    let texts: Vec<str> = []
+    if p is .Some(proj) { for u in proj.util_dirs { for f in yaml_files(std.path.join(proj.dir, u)) { texts.push(std.sys.Fs.read_text(f) ?? continue) } } }
+    parse_utils(texts, langs) catch {
+        RuleError { chain } => fail Failure { title: "Error occurs when parsing global utility rules", help: "Please check the YAML files in your `utilDirs`.", link: "/guide/rule-config/utility-rule.html", chain: chain, code: 8 }
+    }
+}
+
+priv fn load_file(path: str, langs: Vec<LangDef>, utils: Vec<UtilDoc>) -> Vec<RuleConf> needs { TreeSitter, std.sys.Fs } fails { Failure } {
+    let text = std.sys.Fs.read_text(path) ?? fail Failure { title: "Cannot read rule $path", help: "The rule file either does not exist or cannot be opened.", link: "/guide/scan-project.html", chain: [], code: 5 }
+    let rules = parse_rules(text, langs, utils) catch { RuleError { chain } => fail rule_failure(path, chain) }
+    let stem = std.path.normalize(path)
+    let cut: u64 = 0
+    for i in 0..stem.len() { if stem.byte(i) == '/' { cut = i + 1 } }
+    stem = stem[cut..stem.len()].clone()
+    for i in 0..stem.len() { if stem.byte(stem.len() - 1 - i) == '.' { stem = stem[0..stem.len() - 1 - i].clone(); break } }
+    let many = rules.len() > 1
+    for i in 0..rules.len() { if rules[i].info.id.is_empty() { rules[i].info.id = if many { "$stem-$i" } else { stem.clone() } } }
+    rules
+}
+
+priv fn rule_failure(path: str, chain: Vec<str>) -> Failure {
+    Failure { title: "Cannot parse rule $path", help: "The file is not a valid ast-grep rule. Please refer to doc and fix the error.", link: "/guide/rule-config.html", chain: chain.clone(), code: 8 }
+}
+
+/// Every rule the arguments select, with severities overridden and `off` rules dropped.
+/// `keep_off` keeps disabled rules, which the `test` command reports on.
+priv fn load_rules(a: ScanArgs, project: Option<Project>, langs: Vec<LangDef>, keep_off: bool) -> Vec<RuleConf> needs { TreeSitter, std.sys.Fs } fails { Failure } {
+    let utils = load_utils(project, langs)?
+    let rules: Vec<RuleConf> = []
+    if a.rule is .Some(path) { rules = load_file(path, langs, utils)? } else if a.inline_rules is .Some(text) {
+        rules = parse_rules(text, langs, utils) catch { RuleError { chain } => fail rule_failure("INLINE_RULES", chain) }
+    } else {
+        let .Some(p) = project else { fail no_project() }
+        for dir in p.rule_dirs { for f in yaml_files(std.path.join(p.dir, dir)) { for r in load_file(f, langs, utils)? { rules.push(r.clone()) } } }
+        for i in 0..rules.len() { for j in 0..i { if rules[i].info.id == rules[j].info.id && !rules[i].info.id.is_empty() {
+            fail Failure { title: "Duplicate rule id `${rules[i].info.id}` is found.", help: "Rule id must be unique. Please rename one of the rules.", link: "/guide/rule-config.html", chain: [], code: 8 }
+        } } }
+    }
+    if a.overrides.filter is .Some(pat) {
+        let re = regex.Matcher.compile(pat, budget: .Runtime) catch { regex.Refused { why, .. } => fail Failure { title: "Invalid --filter regex", help: why, link: "", chain: [], code: 2 } }
+        let kept: Vec<RuleConf> = []
+        for r in rules { if re.is_match_bytes_at(std.bytes.of_str(r.info.id), 0) { kept.push(r.clone()) } }
+        if kept.is_empty() { fail Failure { title: "Rule not found: $pat", help: "Rule with id '$pat' not found in project configuration. Please make sure it exists.", link: "/guide/tooling-overview.html#parse-code-from-stdin", chain: [], code: 3 } }
+        rules = kept
+    }
+    let out: Vec<RuleConf> = []
+    for r in rules {
+        let one = r.clone()
+        one.info.severity = a.overrides.severity(r.info.id, r.info.severity)
+        if keep_off || one.info.severity != .Off { out.push(one) }
+    }
+    // Rules without a fix come first, then by id, which also fixes the order of the report.
+    out.sort_by { x, y => (x.fixes.len() > 0).cmp(y.fixes.len() > 0).then(x.info.id.cmp(y.info.id)) }
+    out
+}
+
+// ---- Scanning -----------------------------------------------------------------------------------
+
+/// Per-language lookup from node kind to the rules that can match it.
+priv struct LangPlan { pub rules: Vec<u64>, pub by_kind: Vec<Vec<u32>>, pub comments: Vec<bool>, pub literals: Option<Vec<Vec<u8>>> }
+
+priv fn plan(rules: Vec<RuleConf>, lang: u32) -> LangPlan needs { TreeSitter } {
+    let total = TreeSitter.kind_count(lang).to_u64()
+    let p = LangPlan { rules: [], by_kind: [], comments: [], literals: .Some([]) }
+    let buf = Vec.filled<u8>(128, 0)
+    for k in 0..total {
+        p.by_kind.push([])
+        let n = TreeSitter.kind_name(lang, k.to_u32(), mut buf).to_u64()
+        p.comments.push(std.bytes.find(buf, 0, n, std.bytes.of_str("comment")) < n)
+    }
+    p.by_kind.push([])
+    for i in 0..rules.len() {
+        if rules[i].lang != lang { continue }
+        p.rules.push(i)
+        let kinds = rules[i].set.cores[rules[i].core.to_u64()].kinds.clone()
+        for k in 0..kinds.has.len() { if kinds.has[k] { p.by_kind[k].push(i.to_u32()) } }
+        if p.literals is .Some(have) {
+            let next = have.clone()
+            if rules[i].literals is .Some(more) { for m in more { if !next.contains(m) { next.push(m.clone()) } }; p.literals = .Some(next) } else { p.literals = .None }
+        }
+    }
+    p
+}
+
+priv fn has_bytes(src: [u8], needle: [u8]) -> bool { std.bytes.find(src, 0, src.len(), needle) < src.len() }
+
+/// Whether any rule could match, judging by text alone.
+priv fn worth_parsing(p: LangPlan, src: [u8]) -> bool {
+    if p.rules.is_empty() { return false }
+    let .Some(lits) = p.literals else { return true }
+    if has_bytes(src, std.bytes.of_str("ast-grep-ignore")) { return true }
+    for l in lits { if has_bytes(src, l) { return true } }
+    false
+}
+
+priv fn glob_any(gs: Vec<FileGlob>, path: str) -> bool {
+    let b = std.bytes.of_str(path)
+    for g in gs {
+        // globset lets `*` cross `/` and `**/` match nothing; each option covers one of those.
+        if walk.glob_at_bytes_with(g.glob, b, walk.GlobOptions { case_insensitive: g.fold }) { return true }
+        if walk.glob_at_bytes_with(g.glob, b, walk.GlobOptions { case_insensitive: g.fold, cross_separator: true }) { return true }
+    }
+    false
+}
+
+priv fn applies(r: RuleConf, path: str) -> bool {
+    if r.ignores is .Some(g) { if glob_any(g, path) { return false } }
+    if r.files is .Some(g) { return glob_any(g, path) }
+    true
+}
+
+priv fn is_letter(c: std.text.Char) -> bool { std.text.is_alphabetic(c) }
+
+/// Rule ids listed after `ast-grep-ignore:`; `.None` means all rules.
+priv fn ignored_ids(text: str) -> Option<Vec<str>> {
+    let at = text.find("ast-grep-ignore") ?? return .None
+    let after = text[at + 15..text.len()].trim()
+    let colon = after.find(":") ?? return .None
+    let out: Vec<str> = []
+    for part in after[colon + 1..after.len()].clone().split(",") {
+        let p = part.trim_start()
+        let end = p.find(" ") ?? p.len()
+        out.push(p[0..end].clone())
+    }
+    .Some(out)
+}
+
+priv fn find_suppressions(t: Tree, comments: Vec<bool>) -> Vec<Suppression> {
+    let out: Vec<Suppression> = []
+    if !has_bytes(t.src, std.bytes.of_str("ast-grep-ignore")) { return out }
+    let c = Cursor.new()
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.kind == 65535 || !comments[n.kind.to_u64()] { continue }
+        let text = std.text.from_utf8_slice(t.text(i.to_u32())) ?? continue
+        // The marker must be the first word, or the comment is prose that mentions it.
+        let first: u64 = 0
+        for ch in text.chars() { if is_letter(ch) { break }; first += char_width(ch) }
+        if !text[first..text.len()].starts_with("ast-grep-ignore") { continue }
+        c.seek(t.src, n.start.to_u64())
+        let line = c.line
+        let target = line + 1
+        let own_line = true
+        let next: Option<u32> = .None
+        if n.parent != NO_NODE {
+            let prev: Option<u32> = .None
+            let k = n.parent + 1
+            while k < i.to_u32() { prev = .Some(k); k = t.nodes[k.to_u64()].next }
+            if n.next < t.nodes[n.parent.to_u64()].next { next = .Some(n.next) }
+            if prev is .Some(p) {
+                c.seek(t.src, t.nodes[p.to_u64()].end.to_u64())
+                if c.line == line { own_line = false; c.seek(t.src, t.nodes[p.to_u64()].start.to_u64()); target = c.line }
+            }
+        }
+        let ids = ignored_ids(text)
+        if line == 0 && own_line {
+            let whole = true
+            if next is .Some(x) { c.seek(t.src, t.nodes[x.to_u64()].start.to_u64()); whole = c.line >= 2 }
+            if whole { target = std.u64.MAX }
+        }
+        // A later comment for the same line replaces the earlier one.
+        out.push(Suppression { node: i.to_u32(), line: target, ids: ids.clone(), used: false })
+        if target == std.u64.MAX && ids.is_none() { break }
+    }
+    out
+}
+
+/// Index of the suppression that silences `id` on `line`.
+priv fn suppressed(s: Vec<Suppression>, id: str, line: u64) -> Option<u64> {
+    for whole in [true, false] {
+        let i = s.len()
+        while i > 0 {
+            i -= 1
+            if s[i].line != (if whole { std.u64.MAX } else { line }) { continue }
+            if s[i].ids is .Some(ids) { if ids.contains(id) { return .Some(i) } } else { return .Some(i) }
+            break
+        }
+    }
+    .None
+}
+
+priv fn builtin_found(t: Tree, n: u32, message: str, fix: bool) -> Found {
+    let x = t.nodes[n.to_u64()]
+    let edits: Vec<Edit> = []
+    if fix { edits.push(Edit { title: .None, start: x.start, end: x.end, text: [] }) }
+    Found { node: n, start: x.start, end: x.end, env: Env.new(), edits: edits, labels: [Label { primary: true, start: x.start, end: x.end, message: .None }], message: message.clone() }
+}
+
+priv struct ScanPlan { pub rules: Vec<RuleConf>, pub plans: Vec<LangPlan>, pub unused: Severity, pub no_all: Severity }
+
+/// Rule slots past the user's rules, for the two built-in checks on suppressions.
+priv fn unused_slot(s: ScanPlan) -> u64 { s.rules.len() }
+priv fn no_all_slot(s: ScanPlan) -> u64 { s.rules.len() + 1 }
+
+priv fn finish(r: RuleConf, t: Tree, n: u32, mut e: Env) -> Found {
+    let node = t.nodes[n.to_u64()]
+    if r.transforms.len() > 0 {
+        let outer = e.clone()
+        r.set.apply_transforms(r.transforms, r.rewriters, t, mut e, outer)
+    }
+    let edits: Vec<Edit> = []
+    for f in r.fixes {
+        let (s, x) = r.set.fix_range(f, t, n, e)
+        edits.push(Edit { title: f.title.clone(), start: s, end: x, text: f.template.render(t, e, node.start) })
+    }
+    let labels: Vec<Label> = []
+    if r.labels is .Some(conf) {
+        for l in conf {
+            let b = e.lookup(l.name, false) ?? (e.lookup(l.name, true) ?? continue)
+            if b.count == 0 { continue }
+            let (s, x) = t.binding_span(b)
+            labels.push(Label { primary: l.primary, start: s.to_u32(), end: x.to_u32(), message: l.message.clone() })
+        }
+    } else {
+        labels.push(Label { primary: true, start: node.start, end: node.end, message: .None })
+        for l in e.labels { labels.push(Label { primary: false, start: t.nodes[l.to_u64()].start, end: t.nodes[l.to_u64()].end, message: .None }) }
+    }
+    let msg = std.text.from_utf8(r.message.render(t, e, node.start)) ?? ""
+    let out = e.clone()
+    Found { node: n, start: node.start, end: node.end, env: out, edits: edits, labels: labels, message: msg }
+}
+
+/// All findings in one tree, grouped by rule.
+priv fn scan_tree(s: ScanPlan, t: Tree, path: str) -> Vec<Hits> {
+    let p = s.plans[t.lang.to_u64()]
+    let sups = find_suppressions(t, p.comments)
+    let hits: Vec<Hits> = []
+    let slot = Vec.filled<u64>(s.rules.len() + 2, std.u64.MAX)
+    let muted = false
+    for x in sups { if x.line == std.u64.MAX && x.ids.is_none() { muted = true } }
+    if !muted {
+        let on = Vec.filled<bool>(s.rules.len(), false)
+        for r in p.rules { on[r] = applies(s.rules[r], path) }
+        let e = Env.new()
+        let start = e.mark()
+        let c = Cursor.new()
+        for i in 0..t.nodes.len() {
+            let kind = t.nodes[i].kind.to_u64()
+            let k = if kind == 65535 { p.by_kind.len() - 1 } else { kind }
+            for r32 in p.by_kind[k] {
+                let r = r32.to_u64()
+                if !on[r] { continue }
+                if s.rules[r].set.core_matches(s.rules[r].core, t, i.to_u32(), mut e) is .Some(n) {
+                    let silent = false
+                    if sups.len() > 0 {
+                        c.seek(t.src, t.nodes[i].start.to_u64())
+                        if suppressed(sups, s.rules[r].info.id, c.line) is .Some(x) { sups[x].used = true; silent = true }
+                    }
+                    if !silent {
+                        if slot[r] == std.u64.MAX { slot[r] = hits.len(); hits.push(Hits { rule: r, found: [] }) }
+                        hits[slot[r]].found.push(finish(s.rules[r], t, n, mut e))
+                    }
+                }
+                e.rollback(start)
+                e.transformed.clear()
+            }
+        }
+        if s.unused != .Off {
+            let h = Hits { rule: unused_slot(s), found: [] }
+            for x in sups { if !x.used { h.found.push(builtin_found(t, x.node, "Unused 'ast-grep-ignore' directive.", true)) } }
+            if h.found.len() > 0 { hits.push(h) }
+        }
+    }
+    if s.no_all != .Off {
+        let h = Hits { rule: no_all_slot(s), found: [] }
+        for x in sups { if x.ids.is_none() { h.found.push(builtin_found(t, x.node, "ast-grep-ignore must specify rule IDs.", false)) } }
+        if h.found.len() > 0 { hits.push(h) }
+    }
+    hits.sort_by { x, y => x.rule.cmp(y.rule) }
+    hits
+}
+
+priv fn info_of(s: ScanPlan, slot: u64, metadata: bool) -> RuleInfo {
+    if slot == unused_slot(s) { return RuleInfo { id: "unused-suppression", severity: s.unused, note: .None, url: .None, metadata_json: .None } }
+    if slot == no_all_slot(s) { return RuleInfo { id: "no-suppress-all", severity: s.no_all, note: .Some("Use 'ast-grep-ignore: rule-id' to suppress specific rules."), url: .None, metadata_json: .None } }
+    let i = s.rules[slot].info.clone()
+    if !metadata { i.metadata_json = .None }
+    i
+}
+
+// ---- Reporting ----------------------------------------------------------------------------------
+
+/// Text reports say `note` and `help` where rules say `info` and `hint`.
+pub fn severity_word(s: Severity) -> str { match s { .Info => "note", .Hint => "help", _ => severity_name(s) } }
+
+priv fn severity_ink(on: bool, s: Severity) -> str {
+    if !on { return "" }
+    match s { .Error => "\x1b[1;31m", .Warning => "\x1b[1;33m", .Info => "\x1b[1m", _ => "\x1b[2;1m" }
+}
+
+priv fn github_escape(s: str) -> str { s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A") }
+priv fn github_property(s: str) -> str { github_escape(s).replace(":", "%3A").replace(",", "%2C") }
+
+priv fn print_github(mut out: std.bytes.Bytes, path: str, t: Tree, r: RuleInfo, found: Vec<Found>) {
+    let level = match r.severity { .Error => "error", .Warning => "warning", .Info => "notice", _ => { return } }
+    let c = Cursor.new()
+    for f in found {
+        c.seek(t.src, f.start.to_u64())
+        let from = c.line + 1
+        c.seek(t.src, f.end.to_u64())
+        out.push_str("::$level file=${github_property(path)},line=$from,endLine=${c.line + 1},title=${github_property(r.id)}::${github_escape(f.message)}\n")
+    }
+}
+
+priv fn print_brief(mut out: std.bytes.Bytes, ink: Paint, notes: bool, path: str, t: Tree, r: RuleInfo, found: Vec<Found>) {
+    let c = Cursor.new()
+    let sev = severity_ink(ink.on, r.severity)
+    let covered: u32 = 0
+    for f in found {
+        if f.edits.len() > 0 {
+            if f.edits[0].start < covered { continue }
+            covered = f.edits[0].end
+        }
+        c.seek(t.src, f.start.to_u64())
+        out.push_str("$path:${c.line + 1}:${c.column(t.src) + 1}: $sev${severity_word(r.severity)}[${r.id}]:${ink.reset} ${ink.strong}${f.message}${ink.reset}\n")
+        if notes { if r.note is .Some(n) { out.push_str("${ink.note}Note:${ink.reset}\n$n\n"); if !n.ends_with("\n") { out.push_byte('\n') } } }
+    }
+}
+
+/// Rich report for a fixable rule: title, diff and note per finding.
+priv fn print_fixes(mut out: std.bytes.Bytes, ink: Paint, path: str, t: Tree, r: RuleInfo, found: Vec<Found>, context: u64) {
+    let sev = severity_ink(ink.on, r.severity)
+    let next = std.bytes.Bytes.new()
+    let covered: u32 = 0
+    for f in found {
+        if f.edits[0].start < covered { continue }
+        covered = f.edits[0].end
+        print_path(mut out, ink, path)
+        out.push_str("$sev${severity_word(r.severity)}[${r.id}]:${ink.reset} ${ink.strong}${f.message}${ink.reset}\n")
+        next.clear()
+        let one: Vec<Found> = [f.clone()]
+        let _ = apply_edits(t.src, one, mut next)
+        print_diff(mut out, ink, t.src, next, context)
+        if r.note is .Some(n) { out.push_str("${ink.note}Note:${ink.reset}\n$n\n") }
+        out.push_byte('\n')
+    }
+}
+
+priv struct ScanState { pub printed: bool, pub errors: u64, pub applied: u64, pub left: u64, pub session: Session }
+
+priv fn print_hits(mut out: std.bytes.Bytes, a: ScanArgs, s: ScanPlan, ink: Paint, path: str, t: Tree, language: str, h: Hits) {
+    let info = info_of(s, h.rule, a.include_metadata)
+    let names = if h.rule < s.rules.len() { s.rules[h.rule].set.names.clone() } else { Names { list: [] } }
+    match a.output {
+        .Files => print_path(mut out, ink, path),
+        .Json(style) => print_json(mut out, style, path, t, language, names, h.found, .Some(info), a.before, a.after),
+        .Github => print_github(mut out, path, t, info, h.found),
+        .Sarif => print_sarif_results(mut out, path, t, info, h.found),
+        .Text(report) => {
+            let fixable = h.found[0].edits.len() > 0
+            if report != .Rich {
+                if fixable { print_brief(mut out, ink, report == .Medium, path, t, info, h.found) } else { print_brief_labels(mut out, ink.on, report == .Medium, path, t, info, h.found) }
+            } else if fixable { print_fixes(mut out, ink, path, t, info, h.found, if a.before == 0 { 3 } else { a.before }) }
+            else { print_labels(mut out, ink.on, path, t, info, h.found, a.before, a.after) }
+        },
+    }
+}
+
+priv fn write_hits(a: ScanArgs, s: ScanPlan, ink: Paint, path: str, t: Tree, language: str, hits: Vec<Hits>, state: std.sync.Mutex<ScanState>, mut out: std.bytes.Bytes) needs { std.sys.Stdio } {
+    for h0 in hits {
+        let h = h0.clone()
+        if a.max_results.is_some() {
+            let take: u64 = 0
+            let want = h.found.len()
+            state.with { mut st => take = std.num.min(st.left, want); st.left -= take }
+            while h.found.len() > take { let _ = try h.found.pop() }
+            if take == 0 { break }
+        }
+        out.clear()
+        print_hits(mut out, a, s, ink, path, t, language, h)
+        let bad: u64 = if info_of(s, h.rule, false).severity == .Error { h.found.len() } else { 0 }
+        state.with { mut st =>
+            st.errors += bad
+            if out.len() > 0 {
+                let sep = match a.output {
+                    .Json(style) => json_separator(style, !st.printed),
+                    .Sarif => if st.printed { ",\n" } else { "\n" },
+                    _ => "",
+                }
+                let _ = try std.sys.Stdio.write_out(sep)
+                let _ = try std.sys.Stdio.write_out(out)
+                st.printed = true
+            }
+        }
+    }
+}
+
+priv fn scan_file(job: Job, a: ScanArgs, s: ScanPlan, langs: Vec<LangDef>, inner: Vec<Vec<u32>>, ink: Paint, cwd: str, home: str, state: std.sync.Mutex<ScanState>, mut out: std.bytes.Bytes) needs { TreeSitter, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    if a.interactive { let stop = false; state.with { mut st => stop = st.session.quit }; if stop { return } }
+    if a.max_results.is_some() { let stop = false; state.with { mut st => stop = st.left == 0 }; if stop { return } }
+    let .Some(src) = read_source(job.path) else { return }
+    let own = worth_parsing(s.plans[job.lang.to_u64()], src)
+    let embeds = false
+    for l in inner[job.lang.to_u64()] { if worth_parsing(s.plans[l.to_u64()], src) { embeds = true } }
+    if !own && !embeds { return }
+    let abs = if job.path.starts_with("/") { job.path.clone() } else { std.path.normalize(std.path.join(cwd, job.path)) }
+    let rel = if abs.starts_with("$home/") { abs[home.len() + 1..abs.len()].clone() } else { job.path.clone() }
+    let t = parse(job.lang, move src, [])
+    if t.nodes.is_empty() { return }
+    let fixes: Vec<Found> = []
+    let titles: Vec<str> = []
+    let hits = if own { scan_tree(s, t, rel) } else { [] }
+    split_fixes(a, s, mut hits, mut fixes)
+    write_hits(a, s, ink, job.path, t, langs[job.lang.to_u64()].name, hits, state, mut out)
+    if embeds {
+        for inj in injections_in(t, langs) {
+            if inj.lang == job.lang || !worth_parsing(s.plans[inj.lang.to_u64()], t.src) { continue }
+            let sub = parse(inj.lang, t.src.clone(), inj.ranges)
+            if sub.nodes.is_empty() { continue }
+            let more = scan_tree(s, sub, rel)
+            split_fixes(a, s, mut more, mut fixes)
+            write_hits(a, s, ink, job.path, sub, langs[inj.lang.to_u64()].name, more, state, mut out)
+        }
+    }
+    if a.interactive && hits.len() > 0 { state.with { mut st => pause(mut st.session, job.path, 0) } }
+    if fixes.is_empty() { return }
+    fixes.sort_by { x, y => x.start.cmp(y.start) }
+    if a.interactive {
+        for f in fixes { titles.push(f.message.clone()) }
+        let kept: Vec<Found> = []
+        state.with { mut st => kept = choose(mut st.session, ink, job.path, t, fixes, titles, if a.before == 0 { 3 } else { a.before }) }
+        if kept.is_empty() { return }
+        fixes = kept
+    }
+    let new = std.bytes.Bytes.with_capacity(t.src.len())
+    let n = apply_edits(t.src, fixes, mut new)
+    if (try save_file(job.path, new)).is_err() {
+        std.sys.Stdio.eprintln("Error: Cannot rewrite file ${job.path}\nHelp: Fail to apply fix to the file. Skip to next file")
+        return
+    }
+    state.with { mut st => st.applied += n }
+}
+
+/// With `--update-all`, move fixable findings out of `hits`: they are applied, not reported.
+priv fn split_fixes(a: ScanArgs, s: ScanPlan, mut hits: Vec<Hits>, mut fixes: Vec<Found>) {
+    if !a.update_all && !a.interactive { return }
+    let kept: Vec<Hits> = []
+    for h in hits { if h.found[0].edits.len() > 0 { for f in h.found { let g = f.clone(); let r = info_of(s, h.rule, false); g.message = "${severity_word(r.severity)}[${r.id}]: ${f.message}"; fixes.push(g) } } else { kept.push(h.clone()) } }
+    hits = kept
+}
+
+/// The `scan` command. Returns the exit status.
+pub fn scan(a: ScanArgs, langs: Vec<LangDef>, cwd: str) -> u8 needs { TreeSitter, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } fails { Failure } {
+    if a.input.stdin && a.rule.is_none() && a.inline_rules.is_none() { fail Failure { title: "Only one rule can scan code from StdIn.", help: "Please use `--rule path/to/rule.yml` to choose the rule.", link: "/guide/tooling-overview.html#parse-code-from-stdin", chain: [], code: 2 } }
+    let project = load_project(a.config, cwd)?
+    let rules = load_rules(a, project, langs, false)?
+    let ad_hoc = a.rule.is_some() || a.inline_rules.is_some()
+    // Without every rule loaded, an unused suppression may well belong to one that is missing.
+    let partial = ad_hoc || a.overrides.filter.is_some() || a.overrides.by_id.len() > 0 || a.overrides.min != .Off
+    let plans: Vec<LangPlan> = []
+    for l in 0..langs.len() { plans.push(plan(rules, l.to_u32())) }
+    let s = ScanPlan {
+        rules: rules, plans: plans,
+        unused: a.overrides.severity("unused-suppression", if partial { .Off } else { .Hint }),
+        no_all: a.overrides.severity("no-suppress-all", .Off),
+    }
+    let ink = Paint.new(a.color)
+    let inner: Vec<Vec<u32>> = []
+    for h in 0..langs.len() {
+        let mine: Vec<u32> = []
+        for l in injected_langs(langs, h) { if l.to_u64() != h && s.plans[l.to_u64()].rules.len() > 0 { mine.push(l) } }
+        inner.push(mine)
+    }
+    let editor = std.sys.Env.var("EDITOR") ?? "vim"
+    let state = std.sync.Mutex.new(ScanState { printed: false, errors: 0, applied: 0, left: a.max_results ?? 0, session: Session { all: false, quit: false, editor: editor } })
+    match a.output {
+        .Json(style) => { if style != .Stream { let _ = try std.sys.Stdio.write_out("[") } }
+        .Sarif => { let _ = try std.sys.Stdio.write_out(sarif_head()) }
+        _ => {}
+    }
+    if a.input.stdin {
+        if s.rules.len() > 0 {
+            let src = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()
+            let t = parse(s.rules[0].lang, std.bytes.Bytes.into_vec(move src), [])
+            let out = std.bytes.Bytes.new()
+            if t.nodes.len() > 0 { write_hits(a, s, ink, "STDIN", t, langs[t.lang.to_u64()].name, scan_tree(s, t, "STDIN"), state, mut out) }
+        }
+    } else {
+        let wanted = Vec.filled<bool>(langs.len(), false)
+        for r in s.rules {
+            wanted[r.lang.to_u64()] = true
+        }
+        for h in 0..langs.len() { if inner[h].len() > 0 { wanted[h] = true } }
+        let input = a.input.clone()
+        if project is .Some(p) { if input.no_ignore.is_empty() { input.no_ignore = p.no_ignore.clone() } }
+        let home = if a.rule is .Some(r) { std.path.normalize(std.path.join(cwd, std.path.parent(r) ?? ".")) } else if a.inline_rules.is_some() { cwd.clone() } else if project is .Some(p) { p.dir.clone() } else { cwd.clone() }
+        let global_ignore = walk.resolve_global_ignore_env()
+        let jobs = std.sync.Channel.unbounded<Job>()
+        let threads = if input.threads == 0 { std.num.min(std.os.cpu_count(), 12) } else { input.threads }
+        let _ = std.tasks.run_workers<bool>(threads) { w =>
+            if w == 0 { send_jobs(input, langs, wanted, global_ignore, jobs); jobs.close() }
+            let out = std.bytes.Bytes.new()
+            loop {
+                let job = jobs.recv() ?? break
+                scan_file(job, a, s, langs, inner, ink, cwd, home, state, mut out)
+            }
+            true
+        }
+        std.sync.Channel.release(move jobs)
+    }
+    let done = std.sync.Mutex.into_inner(move state)
+    match a.output {
+        .Json(style) => { if style != .Stream { let _ = try std.sys.Stdio.write_out(if done.printed && style == .Pretty { "\n]\n" } else { "]\n" }) } }
+        .Sarif => { let _ = try std.sys.Stdio.write_out(sarif_tail(done.printed)) }
+        _ => {}
+    }
+    if done.applied > 0 { std.sys.Stdio.eprintln("Applied ${done.applied} changes") }
+    if done.errors > 0 { fail Failure { title: "${done.errors} error(s) found in code.", help: "Scan succeeded and found error level diagnostics in the codebase.", link: "", chain: [], code: 1 } }
+    0
+}

@@ -1,0 +1,205 @@
+namespace bdtg
+
+@derive(Copy, Eq)
+pub enum JsonStyle { Pretty, Stream, Compact }
+
+/// Whether any byte of `w` is a control character, `"` or `\`. May say yes for a clean word, never no
+/// for a dirty one.
+@inline @overflow(wrap)
+priv fn needs_escape(w: u64) -> bool {
+    let ones: u64 = 0x0101010101010101
+    let quote = w ^ (ones * 34)
+    let slash = w ^ (ones * 92)
+    (((w - ones * 32) & ~w) | ((quote - ones) & ~quote) | ((slash - ones) & ~slash)) & (ones * 128) != 0
+}
+
+/// Append `s` as a JSON string, escaped the way serde_json does.
+pub fn push_json_str(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        // Skip eight bytes at a time while none needs escaping.
+        if i + 8 <= s.len() && !needs_escape(std.bytes.load_u64_le(s, i)) { i += 8; continue }
+        let c = s[i]
+        i += 1
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        out.push_bytes(s[from..i - 1])
+        from = i
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            8 => out.push_str("\\b"),
+            12 => out.push_str("\\f"),
+            _ => {
+                out.push_str("\\u00")
+                out.push_byte('0' + (c >> 4))
+                let lo = c & 15
+                out.push_byte(if lo < 10 { '0' + lo } else { 'a' + (lo - 10) })
+            },
+        }
+    }
+    out.push_bytes(s[from..s.len()])
+    out.push_byte('"')
+}
+
+pub fn json_position(mut out: std.bytes.Bytes, c: Cursor, src: [u8]) {
+    out.push_str("{\"line\":")
+    out.push_u64(c.line)
+    out.push_str(",\"column\":")
+    out.push_u64(c.column(src))
+    out.push_byte('}')
+}
+
+/// `{"text":...,"range":{...}` without the closing brace.
+priv fn json_span(mut out: std.bytes.Bytes, mut c: Cursor, src: [u8], start: u32, end: u32) {
+    out.push_str("{\"text\":")
+    push_json_str(mut out, src[start.to_u64()..end.to_u64()])
+    out.push_str(",\"range\":{\"byteOffset\":{\"start\":")
+    out.push_u64(start.to_u64())
+    out.push_str(",\"end\":")
+    out.push_u64(end.to_u64())
+    out.push_str("},\"start\":")
+    c.seek(src, start.to_u64())
+    json_position(mut out, c, src)
+    out.push_str(",\"end\":")
+    c.seek(src, end.to_u64())
+    json_position(mut out, c, src)
+    out.push_byte('}')
+}
+
+priv fn char_count(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if (s[i] & 192) != 128 { n += 1 } }
+    n
+}
+
+priv fn json_vars(mut out: std.bytes.Bytes, mut c: Cursor, t: Tree, names: Names, e: Env) {
+    if e.bound.is_empty() && e.transformed.is_empty() && e.labels.is_empty() { return }
+    out.push_str(",\"metaVariables\":{\"single\":{")
+    for pass in 0..2 {
+        let multi = pass == 1
+        if multi { out.push_str("},\"multi\":{") }
+        let first = true
+        for i in 0..e.bound.len() {
+            let b = e.bound[i]
+            if b.multi != multi || b.scope != 0 { continue }
+            // `$A == $A` binds twice; only the latest binding counts.
+            let shadowed = false
+            for j in i + 1..e.bound.len() { if e.bound[j].name == b.name && e.bound[j].multi == multi && e.bound[j].scope == 0 { shadowed = true } }
+            if shadowed { continue }
+            if !first { out.push_byte(',') }
+            first = false
+            push_json_str(mut out, std.bytes.of_str(names.list[b.name.to_u64()]))
+            out.push_byte(':')
+            if multi { out.push_byte('[') }
+            let k = b.first
+            for n in 0..b.count {
+                if n > 0 { out.push_byte(',') }
+                let node = t.nodes[k.to_u64()]
+                json_span(mut out, mut c, t.src, node.start, node.end)
+                out.push_byte('}')
+                k = node.next
+            }
+            if multi { out.push_byte(']') }
+        }
+        // ast-grep keeps nodes matched by relational rules under this name.
+        if multi && e.labels.len() > 0 {
+            out.push_str(if first { "\"secondary\":[" } else { ",\"secondary\":[" })
+            for i in 0..e.labels.len() {
+                if i > 0 { out.push_byte(',') }
+                let node = t.nodes[e.labels[i].to_u64()]
+                json_span(mut out, mut c, t.src, node.start, node.end)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        }
+    }
+    out.push_str("},\"transformed\":{")
+    for i in 0..e.transformed.len() {
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, std.bytes.of_str(names.list[e.transformed[i].name.to_u64()]))
+        out.push_byte(':')
+        push_json_str(mut out, e.transformed[i].text)
+    }
+    out.push_str("}}")
+}
+
+pub fn severity_name(s: Severity) -> str {
+    match s { .Hint => "hint", .Info => "info", .Warning => "warning", .Error => "error", .Off => "off" }
+}
+
+priv fn json_one(mut out: std.bytes.Bytes, mut c: Cursor, path: str, t: Tree, language: str, names: Names, f: Found, rule: Option<RuleInfo>, before: u64, after: u64) {
+    let src = t.src.view_of()
+    json_span(mut out, mut c, src, f.start, f.end)
+    out.push_str(",\"file\":")
+    push_json_str(mut out, std.bytes.of_str(path))
+    c.seek(src, f.start.to_u64())
+    let a = around(src, f.start.to_u64(), f.end.to_u64(), c.line, before, after)
+    out.push_str(",\"lines\":")
+    push_json_str(mut out, src[a.from..a.to])
+    out.push_str(",\"charCount\":{\"leading\":")
+    out.push_u64(char_count(src[a.from..f.start.to_u64()]))
+    out.push_str(",\"trailing\":")
+    out.push_u64(char_count(src[f.end.to_u64()..a.to]))
+    out.push_byte('}')
+    if f.edits.len() > 0 {
+        out.push_str(",\"replacement\":")
+        push_json_str(mut out, f.edits[0].text)
+        out.push_str(",\"replacementOffsets\":{\"start\":")
+        out.push_u64(f.edits[0].start.to_u64())
+        out.push_str(",\"end\":")
+        out.push_u64(f.edits[0].end.to_u64())
+        out.push_byte('}')
+    }
+    out.push_str(",\"language\":")
+    push_json_str(mut out, std.bytes.of_str(language))
+    json_vars(mut out, mut c, t, names, f.env)
+    if rule is .Some(r) {
+        out.push_str(",\"ruleId\":")
+        push_json_str(mut out, std.bytes.of_str(r.id))
+        out.push_str(",\"severity\":\"${severity_name(r.severity)}\",\"note\":")
+        if r.note is .Some(n) { push_json_str(mut out, std.bytes.of_str(n)) } else { out.push_str("null") }
+        out.push_str(",\"message\":")
+        push_json_str(mut out, std.bytes.of_str(f.message))
+        for i in 0..f.labels.len() {
+            let l = f.labels[i]
+            out.push_str(if i == 0 { ",\"labels\":[" } else { "," })
+            json_span(mut out, mut c, src, l.start, l.end)
+            if l.message is .Some(m) { out.push_str(",\"message\":"); push_json_str(mut out, std.bytes.of_str(m)) }
+            out.push_str(if l.primary { ",\"style\":\"primary\"}" } else { ",\"style\":\"secondary\"}" })
+        }
+        if f.labels.len() > 0 { out.push_byte(']') }
+        if r.metadata_json is .Some(m) { out.push_str(",\"metadata\":$m") }
+    }
+    out.push_byte('}')
+}
+
+/// Append one file's matches. The caller writes what goes between files: see `json_separator`.
+pub fn print_json(mut out: std.bytes.Bytes, style: JsonStyle, path: str, t: Tree, language: str, names: Names, found: Vec<Found>, rule: Option<RuleInfo>, before: u64, after: u64) {
+    let c = Cursor.new()
+    for i in 0..found.len() {
+        if i > 0 && style != .Stream { out.push_str(if style == .Pretty { ",\n" } else { "," }) }
+        if style == .Pretty {
+            let one = std.bytes.Bytes.new()
+            json_one(mut one, mut c, path, t, language, names, found[i], rule, before, after)
+            let text = one.to_str() ?? ""
+            out.push_str(std.json.format_pretty(text) ?? text)
+        } else {
+            json_one(mut out, mut c, path, t, language, names, found[i], rule, before, after)
+        }
+        if style == .Stream { out.push_byte('\n') }
+    }
+}
+
+/// What precedes a non-empty chunk: `first` tells whether anything was printed before it.
+pub fn json_separator(style: JsonStyle, first: bool) -> str {
+    match style {
+        .Stream => "",
+        .Pretty => if first { "\n" } else { ",\n" },
+        .Compact => if first { "" } else { "," },
+    }
+}

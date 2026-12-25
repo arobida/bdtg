@@ -1,0 +1,396 @@
+namespace bdtg
+
+// Annotated source snippets, laid out like the `codespan-reporting` crate that ast-grep uses.
+
+priv struct OneLine { pub primary: bool, pub lo: u64, pub hi: u64, pub msg: str }
+
+@derive(Copy, Eq)
+priv enum Edge { Top, Left, Bottom }
+
+/// The part of a multi-line label that crosses one line. `col` is its gutter column.
+priv struct Span { pub col: u64, pub primary: bool, pub edge: Edge, pub at: u64, pub msg: str }
+
+priv struct SnipLine { pub line: u64, pub ones: Vec<OneLine>, pub spans: Vec<Span>, pub must: bool }
+
+priv struct Pen { pub on: bool, pub severity: Severity }
+
+priv fn Pen.set(p: Pen, mut out: std.bytes.Bytes, code: str) { if p.on { out.push_str("\x1b[0m"); out.push_str(code) } }
+priv fn Pen.reset(p: Pen, mut out: std.bytes.Bytes) { if p.on { out.push_str("\x1b[0m") } }
+priv fn Pen.cyan(p: Pen, mut out: std.bytes.Bytes, text: str) { p.set(mut out, "\x1b[36m"); out.push_str(text); p.reset(mut out) }
+
+priv fn Pen.label(p: Pen, mut out: std.bytes.Bytes, primary: bool) {
+    p.set(mut out, if !primary { "\x1b[36m" } else { match p.severity { .Error => "\x1b[31m", .Warning => "\x1b[33m", .Info => "\x1b[32m", _ => "\x1b[36m" } })
+}
+
+priv fn Pen.mark(p: Pen, mut out: std.bytes.Bytes, primary: bool, text: str) { p.label(mut out, primary); out.push_str(text); p.reset(mut out) }
+
+/// Terminal columns `c` takes at column `col`.
+/// shortcut: common wide and combining blocks only, use a full East Asian Width table if carets drift.
+priv fn width_at(c: u32, col: u64) -> u64 {
+    if c == '\t' { return 4 - col % 4 }
+    if c < 32 || (c >= 127 && c < 160) { return 0 }
+    if (c >= 0x300 && c < 0x370) || (c >= 0x200B && c <= 0x200F) || (c >= 0xFE00 && c <= 0xFE0F) { return 0 }
+    if (c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0xA4CF) || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xF900 && c <= 0xFAFF)
+        || (c >= 0xFE30 && c <= 0xFE6F) || (c >= 0xFF00 && c <= 0xFF60) || (c >= 0xFFE0 && c <= 0xFFE6) || (c >= 0x1F300 && c <= 0x1F64F)
+        || (c >= 0x1F680 && c <= 0x1F6FF) || (c >= 0x1F900 && c <= 0x1F9FF) || (c >= 0x20000 && c <= 0x3FFFD) { return 2 }
+    1
+}
+
+/// One character of a line: its byte range and width.
+@derive(Copy)
+priv struct Glyph { pub lo: u64, pub hi: u64, pub width: u64, pub tab: bool }
+
+priv fn glyphs(s: [u8]) -> Vec<Glyph> {
+    let out: Vec<Glyph> = []
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < s.len() {
+        let d = std.bytes.decode_utf8_at(s, i) ?? break
+        let w = width_at(d.c, col)
+        out.push(Glyph { lo: i, hi: i + d.len, width: w, tab: s[i] == '\t' })
+        i += d.len
+        col += w
+    }
+    out
+}
+
+priv fn meets(a: u64, b: u64, lo: u64, hi: u64) -> bool { std.num.max(a, lo) < std.num.min(b, hi) }
+
+priv fn line_at(mut lines: Vec<SnipLine>, line: u64) -> u64 {
+    let at = lines.len()
+    for i in 0..lines.len() {
+        if lines[i].line == line { return i }
+        if lines[i].line > line { at = i; break }
+    }
+    let _ = try lines.insert(at, SnipLine { line: line, ones: [], spans: [], must: false })
+    at
+}
+
+priv fn gutter(mut out: std.bytes.Bytes, p: Pen, pad: u64, border: str) {
+    for _k in 0..=pad { out.push_byte(' ') }
+    p.cyan(mut out, border)
+}
+
+/// Gutter columns beside a row that belongs to no label edge.
+priv fn inner_gutter(mut out: std.bytes.Bytes, p: Pen, columns: u64, spans: Vec<Span>) {
+    let k: u64 = 0
+    for col in 0..columns {
+        if k < spans.len() && spans[k].col == col {
+            if spans[k].edge == .Top { out.push_str("  ") } else { out.push_byte(' '); p.mark(mut out, spans[k].primary, "│") }
+            k += 1
+        } else { out.push_str("  ") }
+    }
+}
+
+/// `|` pointers from hanging messages up to their labels, for characters before `stop`.
+priv fn pointers(mut out: std.bytes.Bytes, p: Pen, gs: Vec<Glyph>, ones: Vec<OneLine>, trailing: u64, stop: u64) {
+    let last: u64 = 0
+    for o in ones { last = std.num.max(last, o.lo) }
+    for g in gs {
+        if g.lo >= stop { break }
+        let hit = false
+        let primary = false
+        for i in 0..ones.len() { if i != trailing && !ones[i].msg.is_empty() && ones[i].lo >= g.lo && ones[i].lo < g.hi { hit = true; primary = primary || ones[i].primary } }
+        if hit { p.mark(mut out, primary, "│") }
+        let used: u64 = if hit { 1 } else { 0 }
+        if g.lo <= last { for _k in used..std.num.max(g.width, used) { out.push_byte(' ') } }
+    }
+}
+
+priv fn source_row(mut out: std.bytes.Bytes, p: Pen, pad: u64, columns: u64, raw: [u8], number: u64, ones: Vec<OneLine>, spans: Vec<Span>) {
+    let end = raw.len()
+    while end > 0 && raw[end - 1] is '\n' | '\r' | 0 { end -= 1 }
+    let s = raw[0..end]
+    let blank: u64 = 0
+    while blank < s.len() && s[blank] is ' ' | '\t' { blank += 1 }
+    let gs = glyphs(s)
+
+    // The source line itself.
+    p.set(mut out, "\x1b[36m")
+    push_right(mut out, number, pad)
+    p.reset(mut out)
+    out.push_byte(' ')
+    p.cyan(mut out, "│")
+    let k: u64 = 0
+    for col in 0..columns {
+        if k < spans.len() && spans[k].col == col {
+            let m = spans[k]
+            if m.edge != .Top { out.push_byte(' '); p.mark(mut out, m.primary, "│") } else if m.at <= blank { out.push_byte(' '); p.mark(mut out, m.primary, "╭") } else { out.push_str("  ") }
+            k += 1
+        } else { out.push_str("  ") }
+    }
+    out.push_byte(' ')
+    let inked = false
+    for g in gs {
+        let primary = false
+        for o in ones { if o.primary && meets(o.lo, o.hi, g.lo, g.hi) { primary = true } }
+        for m in spans { if m.primary && (m.edge == .Left || (m.edge == .Top && g.lo >= m.at) || (m.edge == .Bottom && g.hi <= m.at)) { primary = true } }
+        if primary && !inked { p.label(mut out, true) } else if !primary && inked { p.reset(mut out) }
+        inked = primary
+        if g.tab { for _k in 0..g.width { out.push_byte(' ') } } else { out.push_bytes(s[g.lo..g.hi]) }
+    }
+    if inked { p.reset(mut out) }
+    out.push_byte('\n')
+
+    // Carets, then messages that do not fit beside them.
+    if ones.len() > 0 {
+        let messages: u64 = 0
+        let far: u64 = 0
+        let trailing = std.u64.MAX
+        for i in 0..ones.len() {
+            if !ones[i].msg.is_empty() { messages += 1 }
+            far = std.num.max(far, ones[i].hi)
+            if ones[i].hi == far { trailing = if ones[i].msg.is_empty() { std.u64.MAX } else { i } }
+        }
+        if trailing != std.u64.MAX {
+            let t = trailing
+            for i in 0..ones.len() { if i != t && meets(ones[t].lo, ones[t].hi, ones[i].lo, ones[i].hi) { trailing = std.u64.MAX } }
+        }
+        gutter(mut out, p, pad, "│")
+        inner_gutter(mut out, p, columns, spans)
+        out.push_byte(' ')
+        let before: u8 = 0
+        let cells = gs.clone()
+        cells.push(Glyph { lo: s.len(), hi: s.len() + 1, width: 1, tab: false })
+        for g in cells {
+            // 0 no label, 1 secondary, 2 primary
+            let now: u8 = 0
+            for o in ones { if meets(o.lo, o.hi, g.lo, g.hi) { now = std.num.max(now, if o.primary { 2u8 } else { 1u8 }) } }
+            if now != before { if now == 0 { p.reset(mut out) } else { p.label(mut out, now == 2) } }
+            before = now
+            if now > 0 || g.lo < far { for _k in 0..g.width { out.push_byte(if now == 2 { '^' } else if now == 1 { '-' } else { ' ' }) } }
+        }
+        if before != 0 { p.reset(mut out) }
+        if trailing != std.u64.MAX { out.push_byte(' '); p.mark(mut out, ones[trailing].primary, ones[trailing].msg) }
+        out.push_byte('\n')
+        if messages > (if trailing == std.u64.MAX { 0 } else { 1 }) {
+            gutter(mut out, p, pad, "│")
+            inner_gutter(mut out, p, columns, spans)
+            out.push_byte(' ')
+            pointers(mut out, p, gs, ones, trailing, std.u64.MAX)
+            out.push_byte('\n')
+            let i = ones.len()
+            while i > 0 {
+                i -= 1
+                if i == trailing || ones[i].msg.is_empty() { continue }
+                gutter(mut out, p, pad, "│")
+                inner_gutter(mut out, p, columns, spans)
+                out.push_byte(' ')
+                pointers(mut out, p, gs, ones, trailing, ones[i].lo)
+                p.mark(mut out, ones[i].primary, ones[i].msg)
+                out.push_byte('\n')
+            }
+        }
+    }
+
+    // Rows that open or close multi-line labels.
+    for i in 0..spans.len() {
+        let m = spans[i]
+        if m.edge == .Left || (m.edge == .Top && m.at <= blank) { continue }
+        gutter(mut out, p, pad, "│")
+        let line = if m.edge == .Top { "─" } else { "─" }
+        let under = false
+        let j: u64 = 0
+        for col in 0..columns {
+            if j < spans.len() && spans[j].col == col {
+                let o = spans[j]
+                if j == i {
+                    under = true
+                    out.push_byte(' ')
+                    p.mark(mut out, m.primary, if m.edge == .Top { "╭" } else { "╰" })
+                } else if o.edge == .Left || (o.edge == .Top && i > j) || (o.edge == .Bottom && i < j) {
+                    if under { p.mark(mut out, m.primary, line) } else { out.push_byte(' ') }
+                    p.mark(mut out, o.primary, "│")
+                } else if under { p.mark(mut out, m.primary, "──") } else { out.push_str("  ") }
+                j += 1
+            } else if under { p.mark(mut out, m.primary, "──") } else { out.push_str("  ") }
+        }
+        p.label(mut out, m.primary)
+        for g in gs { if g.lo < (if m.edge == .Top { m.at + 1 } else { m.at }) { for _k in 0..g.width { out.push_str(line) } } }
+        out.push_str(if m.primary { "^" } else { "'" })
+        if m.edge == .Bottom && !m.msg.is_empty() { out.push_str(" ${m.msg}") }
+        p.reset(mut out)
+        out.push_byte('\n')
+    }
+}
+
+pub fn push_right(mut out: std.bytes.Bytes, n: u64, width: u64) {
+    for _k in digits(n)..std.num.max(width, digits(n)) { out.push_byte(' ') }
+    out.push_u64(n)
+}
+
+priv fn push_note(mut out: std.bytes.Bytes, p: Pen, pad: u64, note: str) {
+    let first = true
+    for l in note.lines() {
+        for _k in 0..=pad { out.push_byte(' ') }
+        if first { p.cyan(mut out, "=") } else { out.push_byte(' ') }
+        out.push_str(" $l\n")
+        first = false
+    }
+}
+
+priv fn push_title(mut out: std.bytes.Bytes, p: Pen, r: RuleInfo, message: str) {
+    p.set(mut out, match r.severity { .Error => "\x1b[1m\x1b[38;5;9m", .Warning => "\x1b[1m\x1b[38;5;11m", .Info => "\x1b[1m\x1b[38;5;10m", _ => "\x1b[1m\x1b[38;5;14m" })
+    out.push_str(severity_word(r.severity))
+    if !r.id.is_empty() { out.push_str("[${r.id}]") }
+    p.set(mut out, "\x1b[1m")
+    out.push_str(": $message")
+    p.reset(mut out)
+    out.push_byte('\n')
+}
+
+/// `path:line:column: error[id]: message` for each primary label, with the note when `notes`.
+pub fn print_brief_labels(mut out: std.bytes.Bytes, color: bool, notes: bool, path: str, t: Tree, r: RuleInfo, found: Vec<Found>) {
+    let p = Pen { on: color, severity: r.severity }
+    let c = Cursor.new()
+    for f in found {
+        let any = false
+        for l in f.labels {
+            if !l.primary { continue }
+            any = true
+            c.seek(t.src, l.start.to_u64())
+            out.push_str("$path:${c.line + 1}:${c.column(t.src) + 1}: ")
+            push_title(mut out, p, r, f.message)
+        }
+        if !any { push_title(mut out, p, r, f.message) }
+        if notes { if r.note is .Some(n) { push_note(mut out, p, 0, n) } }
+    }
+}
+
+/// The rich report for rules without a fix. `before`/`after` add lines inside long labels.
+pub fn print_labels(mut out: std.bytes.Bytes, color: bool, path: str, t: Tree, r: RuleInfo, found: Vec<Found>, before: u64, after: u64) {
+    let p = Pen { on: color, severity: r.severity }
+    let src = t.src.view_of()
+    let starts: Vec<u64> = [0]
+    for i in 0..src.len() { if src[i] == '\n' { starts.push(i + 1) } }
+    let c = Cursor.new()
+    for f in found {
+        let lines: Vec<SnipLine> = []
+        let columns: u64 = 0
+        let pad: u64 = 0
+        let anchor: u64 = 0
+        let best: u8 = 0
+        for l in f.labels {
+            c.seek(src, l.start.to_u64())
+            let from = c.line
+            let lo = c.pos - c.line_start
+            c.seek(src, l.end.to_u64())
+            let to = c.line
+            let hi = c.pos - c.line_start
+            pad = std.num.max(pad, digits(to + 1))
+            let rank: u8 = if l.primary { 2 } else { 1 }
+            if rank > best || (rank == best && l.start.to_u64() < anchor) { best = rank; anchor = l.start.to_u64() }
+            let msg = (l.message ?? "").clone()
+            if from == to {
+                let at = line_at(mut lines, from)
+                let one = OneLine { primary: l.primary, lo: lo, hi: std.num.max(hi, lo + 1), msg: msg.clone() }
+                let k: u64 = 0
+                while k < lines[at].ones.len() && (lines[at].ones[k].lo < one.lo || (lines[at].ones[k].lo == one.lo && lines[at].ones[k].hi < one.hi)) { k += 1 }
+                let _ = try lines[at].ones.insert(k, one)
+                lines[at].must = true
+                continue
+            }
+            let col = columns
+            columns += 1
+            for n in from..=to {
+                let at = line_at(mut lines, n)
+                let edge: Edge = if n == from { .Top } else if n == to { .Bottom } else { .Left }
+                lines[at].spans.push(Span { col: col, primary: l.primary, edge: edge, at: if n == from { lo } else { hi }, msg: if n == to { msg.clone() } else { "" } })
+                if edge != .Left || n - from <= before || to - n <= after { lines[at].must = true }
+            }
+        }
+        push_title(mut out, p, r, f.message)
+        if lines.len() > 0 {
+            c.seek(src, anchor)
+            for _k in 0..=pad { out.push_byte(' ') }
+            p.cyan(mut out, "┌─")
+            out.push_str(" $path:${c.line + 1}:${c.column(src) + 1}\n")
+            gutter(mut out, p, pad, "│")
+            inner_gutter(mut out, p, columns, [])
+            out.push_byte('\n')
+            let last = std.u64.MAX
+            for i in 0..lines.len() {
+                if !lines[i].must { continue }
+                let n = lines[i].line
+                if last != std.u64.MAX && n - last == 2 {
+                    // A single hidden line takes no more room than the marker for one.
+                    let spans: Vec<Span> = []
+                    for x in lines { if x.line == n - 1 { spans = x.spans.clone() } }
+                    source_row(mut out, p, pad, columns, src[starts[n - 1]..starts[n]], n, [], spans)
+                } else if last != std.u64.MAX && n - last > 2 {
+                    gutter(mut out, p, pad, "·")
+                    inner_gutter(mut out, p, columns, lines[i].spans)
+                    out.push_byte('\n')
+                }
+                let stop = if n + 1 < starts.len() { starts[n + 1] } else { src.len() }
+                source_row(mut out, p, pad, columns, src[starts[n]..stop], n + 1, lines[i].ones, lines[i].spans)
+                last = n
+            }
+            if r.note.is_some() {
+                gutter(mut out, p, pad, "│")
+                inner_gutter(mut out, p, columns, [])
+                out.push_byte('\n')
+            }
+        }
+        if r.note is .Some(n) { push_note(mut out, p, pad, n) }
+        out.push_byte('\n')
+    }
+}
+
+// ---- SARIF --------------------------------------------------------------------------------------
+
+priv fn sarif_uri(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b = std.bytes.of_str(path)
+    for i in 0..b.len() {
+        let c = b[i]
+        if is_word(c) || c is '-' | '.' | '~' | '/' { out.push_byte(c); continue }
+        out.push_byte('%')
+        for d in [c >> 4, c & 15] { out.push_byte(if d < 10 { '0' + d } else { 'A' + (d - 10) }) }
+    }
+    out.to_str() ?? path.clone()
+}
+
+/// Append one file's results as entries of the `results` array, without separators around them.
+pub fn print_sarif_results(mut out: std.bytes.Bytes, path: str, t: Tree, r: RuleInfo, found: Vec<Found>) {
+    let c = Cursor.new()
+    let uri = sarif_uri(path)
+    let level = match r.severity { .Error => "error", .Warning => "warning", .Off => "none", _ => "note" }
+    for i in 0..found.len() {
+        let f = found[i]
+        c.seek(t.src, f.start.to_u64())
+        let from = "\"startColumn\":${c.column(t.src) + 1},\"startLine\":${c.line + 1}"
+        c.seek(t.src, f.end.to_u64())
+        let to = "\"endColumn\":${c.column(t.src) + 1},\"endLine\":${c.line + 1},"
+        let one = std.bytes.Bytes.new()
+        one.push_byte('{')
+        if f.edits.len() > 0 {
+            let e = f.edits[0]
+            // Line and column are only known when the fix replaces exactly the match.
+            let exact = e.start == f.start && e.end == f.end
+            one.push_str("\"fixes\":[{\"artifactChanges\":[{\"artifactLocation\":{\"uri\":\"$uri\"},\"replacements\":[{\"deletedRegion\":{\"byteLength\":${e.end - e.start},\"byteOffset\":${e.start}")
+            if exact { one.push_str(",$to$from") }
+            one.push_str("},\"insertedContent\":{\"text\":")
+            push_json_str(mut one, e.text)
+            one.push_str("}}]}],\"description\":{\"text\":\"Apply suggested fix\"}}],")
+        }
+        one.push_str("\"level\":\"$level\",\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"$uri\"},\"region\":{\"byteLength\":${f.end - f.start},\"byteOffset\":${f.start},$to\"snippet\":{\"text\":")
+        push_json_str(mut one, t.text(f.node))
+        one.push_str("},$from}}}],\"message\":{\"text\":")
+        push_json_str(mut one, std.bytes.of_str(f.message))
+        one.push_str("},\"ruleId\":")
+        push_json_str(mut one, std.bytes.of_str(r.id))
+        one.push_byte('}')
+        if i > 0 { out.push_str(",\n") }
+        out.push_str("        ")
+        out.push_str((std.json.format_pretty(one.to_str() ?? "{}") ?? "{}").replace("\n", "\n        "))
+    }
+}
+
+pub fn sarif_head() -> str { "{\n  \"runs\": [\n    {\n      \"columnKind\": \"unicodeCodePoints\",\n      \"results\": [" }
+
+/// `any` tells whether results were printed. The version is the ast-grep release this matches.
+pub fn sarif_tail(any: bool) -> str {
+    let end = if any { "\n      ]" } else { "]" }
+    "$end,\n      \"tool\": {\n        \"driver\": {\n          \"name\": \"ast-grep\",\n          \"version\": \"0.51.4\"\n        }\n      }\n    }\n  ],\n  \"version\": \"2.1.0\"\n}\n"
+}

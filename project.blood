@@ -1,0 +1,203 @@
+namespace bdtg
+
+/// A `languageInjections` rule: `$CONTENT` holds code in language `$LANG`, or in `lang`.
+pub struct InjectionRule { pub set: RuleSet, pub core: u32, pub lang: Option<str>, pub targets: Vec<str>, pub content: u32, pub lang_var: u32 }
+
+priv fn bad_language(name: str, why: str) -> Failure {
+    Failure { title: "Cannot load custom language `$name`", help: why.clone(), link: "/advanced/custom-language.html", chain: [], code: 8 }
+}
+
+/// Whether the user told ast-grep to trust this configuration file's native grammars.
+priv fn is_trusted(config: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let dir = std.sys.Env.var("AST_GREP_TRUST_DIR") ?? {
+        let home = std.sys.Env.var("HOME") ?? return false
+        if std.os.target() is .MacOs { "$home/Library/Application Support/ast-grep" } else { "${std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"}/ast-grep" }
+    }
+    let text = std.sys.Fs.read_text(std.path.join(dir, "trusted-configs.json")) ?? return false
+    let list = std.json.decode<Vec<str>>(text) ?? return false
+    list.contains(config)
+}
+
+/// The library for this machine: one path, or a map from target triple to path.
+priv fn library_path(d: yaml.Doc, id: yaml.NodeId) -> str fails { RuleError } {
+    let r = d.resolve(id) ?? id
+    if !(d.kind(r) is .Map) { return yaml_text(d, r, "libraryPath")? }
+    let os = match std.os.target() { .MacOs => "apple-darwin", .Linux => "linux", _ => "windows" }
+    for p in yaml_pairs(d, r, "libraryPath")? {
+        if p.0.contains(os) && (p.0.starts_with("aarch64") == (std.os.host_arch_raw() is .Some(.Aarch64))) { return yaml_text(d, p.1, "libraryPath")? }
+    }
+    fail rule_error("no libraryPath is configured for this platform")
+}
+
+/// Built-in languages plus everything `sgconfig.yml` adds. Native grammars run code from the project,
+/// so they load only with `allow` or when the configuration is already trusted.
+pub fn load_langs(p: Option<Project>, allow: Option<bool>) -> Vec<LangDef> needs { TreeSitter, std.sys.Fs, std.sys.Env } fails { Failure } {
+    let langs = builtin_langs()
+    let .Some(proj) = p else { return langs }
+    let text = std.sys.Fs.read_text(proj.file) ?? return langs
+    let d = yaml.parse(text) ?? return langs
+    let root = d.root_id() ?? return langs
+    if d.is_null(root) { return langs }
+    try {
+        let f = Fields { pairs: yaml_pairs(d, root, "sgconfig")? }
+        if f.get("customLanguages") is .Some(v) {
+            if allow ?? is_trusted(proj.file) {
+                for c in yaml_pairs(d, v, "customLanguages")? {
+                    let g = Fields { pairs: yaml_pairs(d, c.1, c.0)? }
+                    let path = std.path.join(proj.dir, library_path(d, g.get("libraryPath") ?? fail rule_error("missing field `libraryPath`"))?)
+                    let symbol = if g.get("languageSymbol") is .Some(s) { yaml_text(d, s, "languageSymbol")? } else { "tree_sitter_${c.0}" }
+                    if g.get("metaVarChar") is .Some(m) { if yaml_text(d, m, "metaVarChar")? != "$$" { fail bad_language(c.0, "bdtg only supports `$$` as metaVarChar.") } }
+                    let id = provide { std.mem.Arena } {
+                        let cp = std.ffi.CStr.from_str(path) ?? fail bad_language(c.0, "The library path contains a NUL byte.")
+                        let cs = std.ffi.CStr.from_str(symbol) ?? fail bad_language(c.0, "The symbol contains a NUL byte.")
+                        TreeSitter.load(cp, cs)
+                    }
+                    if id == 0xFFFFFFFF { fail bad_language(c.0, "Cannot open $path") }
+                    if id == 0xFFFFFFFE { fail bad_language(c.0, "Cannot find symbol $symbol in $path") }
+                    if id == 0xFFFFFFFD { fail bad_language(c.0, "The grammar's ABI version is incompatible with tree-sitter.") }
+                    // The C side numbers languages in load order, which must stay in step with `langs`.
+                    if id.to_u64() != langs.len() { fail bad_language(c.0, "Too many custom languages.") }
+                    let exts = yaml_strs(d, g.get("extensions") ?? fail rule_error("missing field `extensions`"), "extensions")?
+                    langs.push(LangDef { name: c.0.clone(), aliases: [], extensions: exts, expando: if g.get("expandoChar") is .Some(e) { yaml_text(d, e, "expandoChar")? } else { "$$" } })
+                }
+            }
+        }
+        if f.get("languageGlobs") is .Some(v) {
+            for c in yaml_pairs(d, v, "languageGlobs")? {
+                let l = lang_of_name(langs, c.0) ?? fail rule_error("${c.0} is not supported!")
+                langs[l.to_u64()].globs = yaml_strs(d, c.1, "languageGlobs")?
+            }
+        }
+        if f.get("languageInjections") is .Some(v) {
+            for c in yaml_items(d, v, "languageInjections")? {
+                let g = Fields { pairs: yaml_pairs(d, c, "languageInjections")? }
+                let hname = yaml_text(d, g.get("hostLanguage") ?? fail rule_error("missing field `hostLanguage`"), "hostLanguage")?
+                let host = lang_of_name(langs, hname) ?? fail rule_error("$hname is not supported!")
+                let rs = RuleSet.new(host, langs[host.to_u64()].expando)
+                let core = rs.add_core(d, g)?
+                let inj = g.get("injected") ?? fail rule_error("missing field `injected`")
+                let r = d.resolve(inj) ?? inj
+                let one: Option<str> = if d.kind(r) is .Seq { .None } else { .Some(yaml_text(d, r, "injected")?) }
+                let targets: Vec<str> = if one is .Some(s) { [s.clone()] } else { yaml_strs(d, r, "injected")? }
+                let content = rs.names.intern("CONTENT")
+                let lang_var = rs.names.intern("LANG")
+                langs[host.to_u64()].injections.push(InjectionRule { set: move rs, core: core, lang: one, targets: targets, content: content, lang_var: lang_var })
+            }
+        }
+    } catch { RuleError { chain } => fail config_failure(chain), _ => ? }
+    langs
+}
+
+/// Languages that can appear inside files of `host`.
+pub fn injected_langs(langs: Vec<LangDef>, host: u64) -> Vec<u32> {
+    let names: Vec<str> = if langs[host].name == "Html" { ["css", "js", "ts", "tsx"] } else { [] }
+    for r in langs[host].injections { for t in r.targets { names.push(t.clone()) } }
+    let out: Vec<u32> = []
+    for n in names { if lang_of_name(langs, n) is .Some(l) { if !out.contains(l) { out.push(l) } } }
+    out
+}
+
+/// Regions of `t` written in other languages.
+pub fn injections_in(t: Tree, langs: Vec<LangDef>) -> Vec<Injection> needs { TreeSitter } {
+    let host = t.lang.to_u64()
+    let out: Vec<Injection> = if langs[host].name == "Html" { html_injections(t, langs) } else { [] }
+    let c = Cursor.new()
+    for r in langs[host].injections {
+        let e = Env.new()
+        for i in 0..t.nodes.len() {
+            if r.set.core_matches(r.core, t, i.to_u32(), mut e).is_some() {
+                let name: Option<str> = r.lang.clone()
+                if e.lookup(r.lang_var, false) is .Some(b) { name = .Some(std.text.from_utf8_slice(t.text(b.first)) ?? "") }
+                if e.lookup(r.content, false) is .Some(b) {
+                    if lang_of_name(langs, name ?? "") is .Some(l) {
+                        let n = t.nodes[b.first.to_u64()]
+                        c.seek(t.src, n.start.to_u64())
+                        let row = c.line
+                        let col = c.pos - c.line_start
+                        c.seek(t.src, n.end.to_u64())
+                        out.push(Injection { lang: l, ranges: [n.start, n.end, row.to_u32(), col.to_u32(), c.line.to_u32(), (c.pos - c.line_start).to_u32()] })
+                    }
+                }
+            }
+            e.rollback(Mark { bound: 0, labels: 0, end: 0 })
+        }
+    }
+    out
+}
+
+// ---- --debug-query ------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum DebugFormat { Pattern, Ast, Cst, Sexp }
+
+pub fn kind_text(lang: u32, id: u16) -> str needs { TreeSitter } {
+    if id == 65535 { return "ERROR" }
+    let b = Vec.filled<u8>(256, 0)
+    let n = TreeSitter.kind_name(lang, id.to_u32(), mut b)
+    std.text.from_utf8_slice(b[0..n.to_u64()]) ?? ""
+}
+
+priv fn field_text(lang: u32, id: u16) -> str needs { TreeSitter } {
+    let b = Vec.filled<u8>(256, 0)
+    let n = TreeSitter.field_name(lang, id.to_u32(), mut b)
+    std.text.from_utf8_slice(b[0..n.to_u64()]) ?? ""
+}
+
+priv fn styled(color: bool, code: str, s: str) -> str { if color { "\x1b[${code}m$s\x1b[0m" } else { s.clone() } }
+
+priv fn debug_goals(mut out: str, p: Pattern, names: Names, lang: u32, from: u32, end: u32, depth: u64, color: bool) needs { TreeSitter } {
+    let i = from
+    while i < end {
+        let g = p.goals[i.to_u64()]
+        for _k in 0..depth { out.push("  ") }
+        let text = std.text.from_utf8_slice(p.text[g.text_start.to_u64()..g.text_end.to_u64()]) ?? ""
+        let sigil = if g.named { "$$" } else { "$$$$" }
+        match g.tag {
+            .Terminal => out.push(if g.named { "${styled(color, "1", kind_text(lang, g.kind))} $text\n" } else { "$text\n" }),
+            .Internal => { out.push("${styled(color, "1", kind_text(lang, g.kind))}\n"); debug_goals(mut out, p, names, lang, i + 1, g.next, depth + 1, color) }
+            _ => {
+                let v = match g.tag { .Capture => "$sigil${names.list[g.name.to_u64()]}", .Dropped => "$$_", .MultiCapture => "$$$$$$${names.list[g.name.to_u64()]}", _ => "$$$$$$" }
+                out.push("${styled(color, "3", "MetaVar")} ${styled(color, "1", v)}\n")
+            }
+        }
+        i = g.next
+    }
+}
+
+/// Text for `--debug-query`, describing the pattern `src` was compiled from.
+pub fn debug_query(f: DebugFormat, src: str, p: Pattern, names: Names, id: u32, color: bool) -> str needs { TreeSitter } {
+    if f == .Pattern {
+        let out = "Debug Pattern:\n"
+        debug_goals(mut out, p, names, id, 0, p.goals.len().to_u32(), 0, color)
+        return out
+    }
+    // Trees show the text as typed; only patterns replace `$`.
+    let code = std.bytes.of_str(src)
+    if f == .Sexp {
+        let buf = Vec.filled<u8>(code.len() * 200 + 4096, 0)
+        let n = std.num.min(TreeSitter.sexp(id, code, mut buf), buf.len())
+        return "Debug Sexp:\n${std.text.from_utf8_slice(buf[0..n]) ?? ""}"
+    }
+    let t = parse(id, move code, [])
+    let out = if f == .Ast { "Debug AST:\n" } else { "Debug CST:\n" }
+    let c = Cursor.new()
+    // Ends of the enclosing nodes, for the indentation.
+    let open: Vec<u32> = []
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        while open.len() > 0 && open[open.len() - 1] <= i.to_u32() { let _ = try open.pop() }
+        let named = (n.flags & NAMED) != 0
+        let missing = (n.flags & MISSING) != 0
+        let depth = open.len()
+        if f == .Ast && !named { continue }
+        open.push(n.next)
+        let kind = kind_text(id, n.kind)
+        for _k in 0..depth { out.push("  ") }
+        if n.field != 0 { out.push("${styled(color, "3", field_text(id, n.field))}: ") }
+        c.seek(t.src, n.start.to_u64())
+        out.push("${styled(color, "1", if missing { "MISSING $kind" } else { kind })} (${c.line},${c.pos - c.line_start})-")
+        c.seek(t.src, n.end.to_u64())
+        out.push("(${c.line},${c.pos - c.line_start})\n")
+    }
+    out
+}

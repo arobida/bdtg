@@ -1,0 +1,100 @@
+namespace bdtg
+
+/// A literal run of a template followed by a variable. The final part has no variable.
+@derive(Copy)
+priv struct TemplatePart {
+    pub start: u32
+    pub end: u32
+    pub name: Option<u32>
+    pub multi: bool
+    pub indent: u64
+}
+
+/// A compiled `fix` string.
+pub struct Template { pub text: Vec<u8>, pub parts: Vec<TemplatePart> }
+
+/// Spaces before the first non-space on the line holding `at`; 0 when that line is too long to tell.
+pub fn indent_at(src: [u8], at: u64) -> u64 {
+    let stop = if at > 512 { at - 512 } else { 0 }
+    let indent: u64 = 0
+    let i = at
+    while i > stop {
+        i -= 1
+        if src[i] == '\n' { return indent }
+        indent = if src[i] == ' ' { indent + 1 } else { 0 }
+    }
+    if stop == 0 { indent } else { 0 }
+}
+
+/// Append `text`, moving every line but the first from indentation `from` to indentation `to`.
+pub fn push_reindented(mut out: Vec<u8>, text: [u8], from: u64, to: u64) {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        i += 1
+        out.push(c)
+        if c != '\n' { continue }
+        if to >= from {
+            for _k in 0..to - from { out.push(' ') }
+            continue
+        }
+        let spaces: u64 = 0
+        while spaces < from - to && i + spaces < text.len() && text[i + spaces] == ' ' { spaces += 1 }
+        // Lines with too little indentation stay as they are.
+        if spaces == from - to { i += spaces }
+    }
+}
+
+/// Compile a template. Variables use `$` in every language.
+pub fn Template.compile(src: str, mut names: Names) -> Template {
+    let text = std.bytes.of_str(src)
+    let parts: Vec<TemplatePart> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] != '$' { i += 1; continue }
+        let at = i + 1
+        while at < text.len() && at < i + 3 && text[at] == '$' { at += 1 }
+        let end = at
+        while end < text.len() && ((text[end] >= 'A' && text[end] <= 'Z') || text[end] == '_' || (end > at && text[end] >= '0' && text[end] <= '9')) { end += 1 }
+        if end == at { i += 1; continue }
+        parts.push(TemplatePart {
+            start: start.to_u32(), end: i.to_u32(), name: .Some(names.intern(std.text.from_utf8_slice(text[at..end]) ?? "")),
+            multi: at - i == 3, indent: indent_at(text, i),
+        })
+        i = end
+        start = end
+    }
+    parts.push(TemplatePart { start: start.to_u32(), end: text.len().to_u32(), name: .None, multi: false, indent: 0 })
+    Template { text: move text, parts: move parts }
+}
+
+/// Fill in captures and indent the result for insertion at `at`.
+pub fn Template.render(t: Template, tree: Tree, e: Env, at: u32) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for p in t.parts {
+        for k in p.start.to_u64()..p.end.to_u64() { body.push(t.text[k]) }
+        let .Some(name) = p.name else { continue }
+        if !p.multi {
+            let done = false
+            for v in e.transformed {
+                if v.name == name { push_reindented(mut body, v.text, 0, p.indent); done = true; break }
+            }
+            if done { continue }
+        }
+        let .Some(b) = e.lookup(name, p.multi) else { continue }
+        if b.count == 0 { continue }
+        let (from, to) = tree.binding_span(b)
+        push_reindented(mut body, tree.src[from..to], indent_at(tree.src, from), p.indent)
+    }
+    let out: Vec<u8> = []
+    push_reindented(mut out, body, 0, indent_at(tree.src, at.to_u64()))
+    out
+}
+
+/// Byte span from the first to the last node of a non-empty capture.
+pub fn Tree.binding_span(t: Tree, b: Binding) -> (u64, u64) {
+    let last = b.first
+    for _k in 1..b.count { last = t.nodes[last.to_u64()].next }
+    (t.nodes[b.first.to_u64()].start.to_u64(), t.nodes[last.to_u64()].end.to_u64())
+}

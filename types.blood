@@ -1,0 +1,33 @@
+namespace bdtg
+
+@derive(Copy, Eq)
+pub enum Severity { Hint, Info, Warning, Error, Off }
+
+/// One edit: replace `start..end` of the file with `text`.
+pub struct Edit { pub title: Option<str>, pub start: u32, pub end: u32, pub text: Vec<u8> }
+
+/// A highlighted span of a finding. The first label is the match itself.
+pub struct Label { pub primary: bool, pub start: u32, pub end: u32, pub message: Option<str> }
+
+/// One match, ready to print. `edits` is empty when nothing is rewritten; more than one means the
+/// rule offers alternative fixes and the first is the default.
+pub struct Found {
+    pub node: u32
+    pub start: u32
+    pub end: u32
+    pub env: Env
+    pub edits: Vec<Edit>
+    pub labels: Vec<Label>
+    /// Interpolated rule message; empty for `run`.
+    pub message: str
+}
+
+/// What printers need to know about the rule behind a `Found`.
+pub struct RuleInfo {
+    pub id: str
+    pub severity: Severity
+    pub note: Option<str>
+    pub url: Option<str>
+    /// `metadata:` from the rule file, already encoded as compact JSON.
+    pub metadata_json: Option<str>
+}

@@ -1,0 +1,304 @@
+namespace bdtg
+
+// The `lsp` command: diagnostics, quick fixes, fix-all and hover notes over stdio.
+
+priv struct OpenDoc { pub uri: str, pub path: str, pub lang: u32, pub version: i64, pub text: Vec<u8> }
+
+@derive(Copy)
+priv struct Spot { pub line: u64, pub col: u64 }
+
+/// A finding with editor positions. `fixes` are `(title, start, end, text)`.
+priv struct Note { pub start: Spot, pub end: Spot, pub info: RuleInfo, pub message: str, pub fixes: Vec<(str, Spot, Spot, str)>, pub related: Vec<(Spot, Spot, str)> }
+
+priv const MAX_MESSAGE: u64 = 268435456
+
+/// Byte offset to an LSP position, whose columns count UTF-16 units.
+priv fn spot(mut c: Cursor, src: [u8], at: u32) -> Spot {
+    c.seek(src, at.to_u64())
+    let col: u64 = 0
+    for i in c.line_start..c.pos { if (src[i] & 192) != 128 { col += if src[i] >= 240 { 2 } else { 1 } } }
+    Spot { line: c.line, col: col }
+}
+
+priv fn before(a: Spot, b: Spot) -> bool { a.line < b.line || (a.line == b.line && a.col < b.col) }
+
+priv fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    push_json_str(mut b, std.bytes.of_str(s))
+    b.to_str() ?? "\"\""
+}
+
+priv fn range_json(a: Spot, b: Spot) -> str { "{\"start\":{\"line\":${a.line},\"character\":${a.col}},\"end\":{\"line\":${b.line},\"character\":${b.col}}}" }
+
+priv fn send(body: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("Content-Length: ${body.len()}\r\n\r\n$body") }
+
+priv fn reply(id: str, result: str) needs { std.sys.Stdio } { send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}") }
+
+priv fn notify(method: str, params: str) needs { std.sys.Stdio } { send("{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}") }
+
+/// Read one framed message; `.None` at end of input or on a broken header.
+priv fn receive(mut buf: std.bytes.Bytes) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    loop {
+        let v = buf.view_of()
+        let head = std.bytes.find(v, 0, v.len(), std.bytes.of_str("\r\n\r\n"))
+        if head < v.len() {
+            let size: Option<u64> = .None
+            for l in (std.text.from_utf8_slice(v[0..head]) ?? return .None).split("\r\n") {
+                if std.text.lower(l).starts_with("content-length:") { size = .Some(std.num.parse_u64(l[15..l.len()].trim()) ?? return .None) }
+            }
+            let n = size ?? return .None
+            if n > MAX_MESSAGE { return .None }
+            if v.len() >= head + 4 + n {
+                let body: Vec<u8> = []
+                for i in head + 4..head + 4 + n { body.push(v[i]) }
+                buf.consume(head + 4 + n)
+                return .Some(body)
+            }
+        } else if v.len() > 65536 { return .None }
+        if (std.sys.Stdio.read_in(mut buf) ?? 0) == 0 { return .None }
+    }
+}
+
+/// `file://` URI to a path, decoding `%XX`.
+priv fn uri_path(uri: str) -> Option<str> {
+    if !uri.starts_with("file://") { return .None }
+    let b = std.bytes.of_str(uri)
+    let out: Vec<u8> = []
+    let i: u64 = 7
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() {
+            let hi = hex_value(b[i + 1])
+            let lo = hex_value(b[i + 2])
+            if hi < 16 && lo < 16 { out.push(hi * 16 + lo); i += 3; continue }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    try { .Some(std.text.from_utf8(out)?) } catch { _ => .None }
+}
+
+priv fn hex_value(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 }
+}
+
+/// Every finding in a document, including code embedded in other languages.
+priv fn notes_of(d: OpenDoc, s: ScanPlan, langs: Vec<LangDef>, home: str) -> Vec<Note> needs { TreeSitter } {
+    let out: Vec<Note> = []
+    let t = parse(d.lang, d.text.clone(), [])
+    if t.nodes.is_empty() { return out }
+    let rel = if d.path.starts_with("$home/") { d.path[home.len() + 1..d.path.len()].clone() } else { d.path.clone() }
+    let trees: Vec<Tree> = []
+    for inj in injections_in(t, langs) { if inj.lang != d.lang { trees.push(parse(inj.lang, d.text.clone(), inj.ranges)) } }
+    trees.push(move t)
+    let c = Cursor.new()
+    for u in trees {
+        if u.nodes.is_empty() { continue }
+        for h in scan_tree(s, u, rel) {
+            let info = info_of(s, h.rule, false)
+            let labelled = h.rule < s.rules.len() && s.rules[h.rule].labels.is_some()
+            for f in h.found {
+                let start = f.start
+                let end = f.end
+                let related: Vec<(Spot, Spot, str)> = []
+                if labelled {
+                    for l in f.labels { if l.primary { start = l.start; end = l.end; break } }
+                    for l in f.labels { if l.message is .Some(m) { related.push((spot(mut c, u.src, l.start), spot(mut c, u.src, l.end), m.clone())) } }
+                }
+                let fixes: Vec<(str, Spot, Spot, str)> = []
+                for e in f.edits { fixes.push(((e.title ?? "Fix `${info.id}` with ast-grep").clone(), spot(mut c, u.src, e.start), spot(mut c, u.src, e.end), std.text.from_utf8_slice(e.text) ?? "")) }
+                out.push(Note { start: spot(mut c, u.src, start), end: spot(mut c, u.src, end), info: info.clone(), message: if f.message.is_empty() { info.id.clone() } else { f.message.clone() }, fixes: fixes, related: related })
+            }
+        }
+    }
+    out.sort_by { x, y => x.start.line.cmp(y.start.line).then(x.start.col.cmp(y.start.col)) }
+    out
+}
+
+priv fn publish(d: OpenDoc, notes: Vec<Note>) needs { std.sys.Stdio } {
+    let list = ""
+    for n in notes {
+        if !list.is_empty() { list.push(",") }
+        let level: u64 = match n.info.severity { .Error => 1, .Warning => 2, .Info => 3, _ => 4 }
+        list.push("{\"range\":${range_json(n.start, n.end)},\"severity\":$level,\"code\":${quoted(n.info.id)},")
+        if n.info.url is .Some(u) { list.push("\"codeDescription\":{\"href\":${quoted(u)}},") }
+        list.push("\"source\":\"ast-grep\",\"message\":${quoted(n.message)}")
+        if n.related.len() > 0 {
+            list.push(",\"relatedInformation\":[")
+            for i in 0..n.related.len() {
+                if i > 0 { list.push(",") }
+                let r = n.related[i].clone()
+                list.push("{\"location\":{\"uri\":${quoted(d.uri)},\"range\":${range_json(r.0, r.1)}},\"message\":${quoted(r.2)}}")
+            }
+            list.push("]")
+        }
+        list.push("}")
+    }
+    notify("textDocument/publishDiagnostics", "{\"uri\":${quoted(d.uri)},\"diagnostics\":[$list],\"version\":${d.version}}")
+}
+
+/// All first-choice fixes that do not overlap, as a workspace edit; `.None` when there are none.
+priv fn fix_all(d: OpenDoc, notes: Vec<Note>) -> Option<str> {
+    let edits = ""
+    let last = Spot { line: 0, col: 0 }
+    for n in notes {
+        if n.fixes.is_empty() || before(n.start, last) { continue }
+        let f = n.fixes[0].clone()
+        if before(f.1, last) { continue }
+        if !edits.is_empty() { edits.push(",") }
+        edits.push("{\"range\":${range_json(f.1, f.2)},\"newText\":${quoted(f.3)}}")
+        last = f.2
+    }
+    if edits.is_empty() { .None } else { .Some("{\"changes\":{${quoted(d.uri)}:[$edits]}}") }
+}
+
+priv fn load_plan(config: Option<str>, langs: Vec<LangDef>, cwd: str) -> ScanPlan needs { TreeSitter, std.sys.Fs } fails { Failure } {
+    let a = ScanArgs {
+        rule: .None, inline_rules: .None, config: config.clone(), allow_native: .None, overrides: Overrides { by_id: [], filter: .None, min: .Off },
+        input: Input { paths: [], globs: [], no_ignore: [], threads: 0, stdin: false }, interactive: false,
+        output: .Text(.Rich), include_metadata: false, update_all: false, color: false, before: 0, after: 0, max_results: .None,
+    }
+    let rules = load_rules(a, load_project(config, cwd)?, langs, false)?
+    let plans: Vec<LangPlan> = []
+    for l in 0..langs.len() { plans.push(plan(rules, l.to_u32())) }
+    ScanPlan { rules: rules, plans: plans, unused: .Hint, no_all: .Off }
+}
+
+priv fn at_spot(c: std.json.Cursor) -> Spot fails { std.json.Bad } { Spot { line: c.field("line")?.as_u64()?, col: c.field("character")?.as_u64()? } }
+
+/// Code actions for a request's `params`.
+priv fn actions(d: OpenDoc, notes: Vec<Note>, params: std.json.Cursor) -> str fails { std.json.Bad } {
+    let ctx = params.field("context")?
+    if ctx.opt_field("only")? is .Some(found) {
+        let only = found
+        while only.next_elem()? is .Some(k) {
+            if k.as_str()?.starts_with("source.fixAll") {
+                let edit = fix_all(d, notes) ?? return "null"
+                return "[{\"title\":\"Fix by ast-grep\",\"kind\":\"source.fixAll.ast-grep\",\"edit\":$edit}]"
+            }
+        }
+    }
+    let out = ""
+    let list = ctx.field("diagnostics")?
+    let any = false
+    while list.next_elem()? is .Some(g) {
+        any = true
+        if !g.str_or("source", "")?.contains("ast-grep") { continue }
+        let id = g.str_or("code", "") ?? continue
+        let from = at_spot(g.field("range")?.field("start")?)?
+        let to = at_spot(g.field("range")?.field("end")?)?
+        for n in notes {
+            if n.info.id != id || n.start.line != from.line || n.start.col != from.col || n.end.line != to.line || n.end.col != to.col { continue }
+            for i in 0..n.fixes.len() {
+                let f = n.fixes[i].clone()
+                if !out.is_empty() { out.push(",") }
+                out.push("{\"title\":${quoted(f.0)},\"kind\":\"quickfix\",\"edit\":{\"changes\":{${quoted(d.uri)}:[{\"range\":${range_json(f.1, f.2)},\"newText\":${quoted(f.3)}}]}},\"isPreferred\":${i == 0}}")
+            }
+            break
+        }
+    }
+    if any { "[$out]" } else { "null" }
+}
+
+priv fn hover(notes: Vec<Note>, at: Spot) -> str {
+    let i = notes.len()
+    while i > 0 {
+        i -= 1
+        let n = notes[i]
+        if before(at, n.start) || before(n.end, at) { continue }
+        if n.info.note is .Some(text) { return "{\"contents\":{\"kind\":\"markdown\",\"value\":${quoted(text)}},\"range\":${range_json(n.start, n.end)}}" }
+    }
+    "null"
+}
+
+priv struct Server { pub docs: Vec<OpenDoc>, pub plan: ScanPlan, pub home: str, pub stopping: bool, pub watch: bool }
+
+priv fn Server.find(s: Server, uri: str) -> Option<u64> {
+    for i in 0..s.docs.len() { if s.docs[i].uri == uri { return .Some(i) } }
+    .None
+}
+
+/// Handle one message. True when the client asked the server to exit.
+priv fn Server.handle(mut s: Server, msg: std.json.Cursor, langs: Vec<LangDef>, config: Option<str>, cwd: str) -> bool needs { TreeSitter, std.sys.Fs, std.sys.Stdio } fails { std.json.Bad } {
+    let .Some(method) = msg.opt_str("method")? else { return false }
+    let id: Option<str> = .None
+    if msg.opt_field("id")? is .Some(i) { id = .Some(std.text.from_utf8_slice(i.raw()?) ?? "null") }
+    match method {
+        "exit" => { return true }
+        "initialize" => {
+            let p = msg.field("params")?
+            s.watch = try { p.field("capabilities")?.field("workspace")?.field("didChangeWatchedFiles")?.field("dynamicRegistration")?.as_bool()? } catch { _ => false }
+            reply(id ?? "null", "{\"serverInfo\":{\"name\":\"ast-grep language server\"},\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\",\"source.fixAll.ast-grep\"]},\"executeCommandProvider\":{\"commands\":[\"ast-grep.applyAllFixes\"]}}}")
+        }
+        "initialized" => {
+            if s.watch { send("{\"jsonrpc\":\"2.0\",\"id\":\"watch\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"ast-grep-config-watcher\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/*.{yml,yaml}\"}]}}]}}") }
+        }
+        "workspace/didChangeWatchedFiles" => {
+            match try load_plan(config, langs, cwd) {
+                .Ok(p) => { s.plan = p; for d in s.docs { publish(d, notes_of(d, s.plan, langs, s.home)) } }
+                .Err(e) => { notify("window/showMessage", "{\"type\":1,\"message\":${quoted("Failed to reload rules: ${e.title}")}}") }
+            }
+        }
+        "textDocument/didOpen" => {
+            let t = msg.field("params")?.field("textDocument")?
+            let uri = t.field("uri")?.as_str()?
+            let path = uri_path(uri) ?? return false
+            let lang = lang_of_path(langs, path) ?? return false
+            let d = OpenDoc { uri: uri.clone(), path: path, lang: lang, version: t.i64_or("version", 0)?, text: std.bytes.of_str(t.field("text")?.as_str()?) }
+            publish(d, notes_of(d, s.plan, langs, s.home))
+            if s.find(uri) is .Some(i) { s.docs[i] = d } else { s.docs.push(d) }
+        }
+        "textDocument/didChange" => {
+            let p = msg.field("params")?
+            let i = s.find(p.field("textDocument")?.field("uri")?.as_str()?) ?? return false
+            let version = p.field("textDocument")?.i64_or("version", 0)?
+            if version < s.docs[i].version { return false }
+            // Full sync: the last change holds the whole text.
+            let list = p.field("contentChanges")?
+            while list.next_elem()? is .Some(c) { s.docs[i].text = std.bytes.of_str(c.field("text")?.as_str()?) }
+            s.docs[i].version = version
+            publish(s.docs[i], notes_of(s.docs[i], s.plan, langs, s.home))
+        }
+        "textDocument/didClose" => {
+            if s.find(msg.field("params")?.field("textDocument")?.field("uri")?.as_str()?) is .Some(i) {
+                let kept: Vec<OpenDoc> = []
+                for k in 0..s.docs.len() { if k != i { kept.push(s.docs[k].clone()) } }
+                s.docs = kept
+            }
+        }
+        "textDocument/codeAction" | "textDocument/hover" => {
+            let p = msg.field("params")?
+            let out = "null"
+            if s.find(p.field("textDocument")?.field("uri")?.as_str()?) is .Some(i) {
+                let notes = notes_of(s.docs[i], s.plan, langs, s.home)
+                out = if method == "textDocument/hover" { hover(notes, at_spot(p.field("position")?)?) } else { actions(s.docs[i], notes, p)? }
+            }
+            reply(id ?? "null", out)
+        }
+        "workspace/executeCommand" => {
+            let p = msg.field("params")?
+            if p.field("command")?.as_str()? == "ast-grep.applyAllFixes" {
+                if s.find(p.field("arguments")?.index(0)?.field("uri")?.as_str()?) is .Some(i) {
+                    if fix_all(s.docs[i], notes_of(s.docs[i], s.plan, langs, s.home)) is .Some(edit) { send("{\"jsonrpc\":\"2.0\",\"id\":\"apply\",\"method\":\"workspace/applyEdit\",\"params\":{\"edit\":$edit}}") }
+                }
+            }
+            reply(id ?? "null", "null")
+        }
+        "shutdown" => { s.stopping = true; reply(id ?? "null", "null") }
+        _ => { if id is .Some(i) { send("{\"jsonrpc\":\"2.0\",\"id\":$i,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}") } }
+    }
+    false
+}
+
+/// Serve the Language Server Protocol until the client exits.
+pub fn serve_lsp(config: Option<str>, langs: Vec<LangDef>, cwd: str) -> u8 needs { TreeSitter, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let .Some(project) = load_project(config, cwd)? else { fail no_project() }
+    let s = Server { docs: [], plan: load_plan(config, langs, cwd)?, home: project.dir, stopping: false, watch: false }
+    let buf = std.bytes.Bytes.new()
+    while receive(mut buf) is .Some(body) {
+        let done = s.handle(std.json.Cursor.new(body), langs, config, cwd) catch {
+            _ => { send("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Invalid message\"}}"); false }
+        }
+        if done { break }
+    }
+    if s.stopping { 0 } else { 1 }
+}

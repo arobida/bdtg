@@ -1,0 +1,321 @@
+namespace bdtg
+
+// The `test` and `new` commands.
+
+pub struct TestArgs {
+    pub config: Option<str>
+    pub allow_native: Option<bool>
+    pub test_dir: Option<str>
+    pub snapshot_dir: Option<str>
+    pub skip_snapshots: bool
+    pub update_all: bool
+    pub filter: Option<str>
+    pub include_off: bool
+    pub color: bool
+}
+
+priv struct TestCase { pub id: str, pub valid: Vec<str>, pub invalid: Vec<str>, pub snapshot_file: str }
+
+/// `(code, YAML of its snapshot)` pairs of one rule's baseline.
+priv struct Baseline { pub id: str, pub snaps: Vec<(str, str)> }
+
+@derive(Copy, Eq)
+priv enum Status { Pass, Updated, Wrong, Missing, Noisy }
+
+// ---- YAML output, quoted the way ast-grep's serializer does -------------------------------------
+
+/// Words YAML would read back as something other than a string.
+priv fn reads_as_other(s: str) -> bool {
+    if s.is_empty() { return true }
+    let d = yaml.parse("- ${s}") ?? return true
+    let root = d.root_id() ?? return true
+    let v = d.at(root, 0) ?? return true
+    if !(d.kind(v) is .Scalar) { return false }
+    let l = std.text.lower(s)
+    d.is_null(v) || d.as_bool(v).is_some() || d.as_f64(v).is_some() || (l is "yes" | "no" | "on" | "off" | "y" | "n" | "<<" | "~")
+}
+
+priv fn plain_ok(s: str, key: bool) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.is_empty() || b[0] is ' ' | '\t' || b[b.len() - 1] is ' ' | '\t' || s.starts_with("---") || s.starts_with("...") { return false }
+    if b[0] is ',' | ':' | '[' | ']' | '{' | '}' | '#' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`' { return false }
+    if b[0] is '-' | '?' && (b.len() == 1 || b[1] == ' ') { return false }
+    for c in b { if c < 32 || c == 127 || (key && c == ':') { return false } }
+    !(s.contains(": ") || s.contains(" #") || s.ends_with(":")) && !reads_as_other(s)
+}
+
+priv fn push_quoted(mut out: str, s: str) {
+    let b = std.bytes.Bytes.new()
+    push_json_str(mut b, std.bytes.of_str(s))
+    out.push(b.to_str() ?? "\"\"")
+}
+
+/// A string value after `key: `. Multi-line text becomes a block indented by `indent`.
+priv fn push_value(mut out: str, s: str, indent: str) {
+    if s.contains("\n") && !s.contains("\r") && !s.contains("\t") && !s.starts_with(" ") && !s.starts_with("\n") {
+        let body = s.clone()
+        let tail: u64 = 0
+        while body.ends_with("\n") { body = body[0..body.len() - 1].clone(); tail += 1 }
+        out.push(if tail == 0 { "|-" } else if tail == 1 { "|" } else { "|+" })
+        for l in body.split("\n") { out.push("\n"); if !l.is_empty() { out.push("$indent$l") } }
+        for _k in 1..tail { out.push("\n") }
+    } else if plain_ok(s, false) { out.push(s) } else { push_quoted(mut out, s) }
+    out.push("\n")
+}
+
+/// Snapshot of the first match in `code`, or `.None` when nothing matches.
+priv fn snapshot(s: ScanPlan, r: u64, code: str, indent: str) -> Option<str> needs { TreeSitter } {
+    let conf = s.rules[r]
+    let t = parse(conf.lang, std.bytes.of_str(code), [])
+    let e = Env.new()
+    for i in 0..t.nodes.len() {
+        let .Some(n) = conf.set.core_matches(conf.core, t, i.to_u32(), mut e) else { e.rollback(Mark { bound: 0, labels: 0, end: 0 }); continue }
+        let f: Vec<Found> = [finish(conf, t, n, mut e)]
+        let out = ""
+        if f[0].edits.len() > 0 {
+            let b = std.bytes.Bytes.new()
+            let _ = apply_edits(t.src, f, mut b)
+            out.push("${indent}fixed: ")
+            push_value(mut out, b.to_str() ?? "", "$indent  ")
+        }
+        out.push("${indent}labels:\n")
+        for l in f[0].labels {
+            out.push("$indent- source: ")
+            push_value(mut out, std.text.from_utf8_slice(t.src[l.start.to_u64()..l.end.to_u64()]) ?? "", "$indent    ")
+            if l.message is .Some(m) { out.push("$indent  message: "); push_value(mut out, m, "$indent    ") }
+            out.push("$indent  style: ${if l.primary { "primary" } else { "secondary" }}\n$indent  start: ${l.start}\n$indent  end: ${l.end}\n")
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// A stored snapshot rewritten in our own formatting, so hand-edited files still compare equal.
+priv fn normalized(d: yaml.Doc, id: yaml.NodeId) -> str fails { RuleError } {
+    let f = Fields { pairs: yaml_pairs(d, id, "snapshots")? }
+    let out = ""
+    if f.get("fixed") is .Some(v) { out.push("fixed: "); push_value(mut out, yaml_text(d, v, "fixed")?, "  ") }
+    out.push("labels:\n")
+    for l in yaml_items(d, f.get("labels") ?? fail rule_error("missing field `labels`"), "labels")? {
+        let g = Fields { pairs: yaml_pairs(d, l, "labels")? }
+        out.push("- source: ")
+        push_value(mut out, yaml_text(d, g.get("source") ?? fail rule_error("missing field `source`"), "source")?, "    ")
+        if g.get("message") is .Some(m) { out.push("  message: "); push_value(mut out, yaml_text(d, m, "message")?, "    ") }
+        for k in ["style", "start", "end"] { out.push("  $k: ${yaml_text(d, g.get(k) ?? fail rule_error("missing field `$k`"), k)?}\n") }
+    }
+    out
+}
+
+/// Move a snapshot written without indentation `by` spaces right, for the snapshot file.
+priv fn indented(s: str, by: str) -> str {
+    let out = ""
+    for l in s.lines() { if l.is_empty() { out.push("\n") } else { out.push("$by$l\n") } }
+    out
+}
+
+// ---- Discovery ----------------------------------------------------------------------------------
+
+priv fn test_failure(path: str, chain: Vec<str>) -> Failure {
+    Failure { title: "Cannot parse test case $path", help: "The file is not a valid ast-grep test case. Please refer to doc and fix the error.", link: "/guide/test-rule.html", chain: chain.clone(), code: 8 }
+}
+
+priv fn read_tests(dir: str, snap_dir: str, keep: Option<regex.Matcher>, mut cases: Vec<TestCase>, mut base: Vec<Baseline>) needs { std.sys.Fs } fails { Failure } {
+    // Snapshot files are written under this folder, so it must stay inside the test folder.
+    for part in snap_dir.split("/") {
+        if part == ".." || snap_dir.starts_with("/") || snap_dir.is_empty() { fail Failure { title: "Invalid snapshot directory $snap_dir", help: "It must be a relative path inside the test directory.", link: "/guide/test-rule.html", chain: [], code: 8 } }
+    }
+    let snaps = std.path.normalize(std.path.join(dir, snap_dir))
+    for path in yaml_files(dir) {
+        let text = std.sys.Fs.read_text(path) ?? continue
+        let d = match try yaml.parse_all(text) { .Ok(d) => d, .Err(e) => fail test_failure(path, [e.msg.clone()]) }
+        let is_snap = std.path.normalize(path).starts_with("$snaps/")
+        for i in 0..d.doc_count() {
+            let .Some(root) = d.doc_root(i) else { continue }
+            if d.is_null(root) { continue }
+            try {
+                let f = Fields { pairs: yaml_pairs(d, root, "test")? }
+                let id = yaml_text(d, f.get("id") ?? fail rule_error("missing field `id`"), "id")?
+                if keep is .Some(re) { if !re.is_match_bytes_at(std.bytes.of_str(id), 0) { continue } }
+                if is_snap {
+                    let b = Baseline { id: id, snaps: [] }
+                    if f.get("snapshots") is .Some(s) { for p in yaml_pairs(d, s, "snapshots")? { b.snaps.push((p.0.clone(), normalized(d, p.1)?)) } }
+                    base.push(b)
+                } else {
+                    if id.contains("/") || id is "" | "." | ".." { fail rule_error("Test id `$id` cannot be used as a file name.") }
+                    let c = TestCase { id: id, valid: [], invalid: [], snapshot_file: std.path.join(snaps, "$id-snapshot.yml") }
+                    if f.get("valid") is .Some(v) { c.valid = yaml_strs(d, v, "valid")? }
+                    if f.get("invalid") is .Some(v) { c.invalid = yaml_strs(d, v, "invalid")? }
+                    cases.push(c)
+                }
+            } catch { RuleError { chain } => fail test_failure(path, chain) }
+        }
+    }
+}
+
+// ---- Running ------------------------------------------------------------------------------------
+
+priv fn push_code(mut out: std.bytes.Bytes, code: str) {
+    for l in code.lines() { if l.is_empty() { out.push_byte('\n') } else { out.push_str("  $l\n") } }
+}
+
+/// The `test` command. Returns the exit status.
+pub fn test_rules(a: TestArgs, langs: Vec<LangDef>, cwd: str) -> u8 needs { TreeSitter, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Failure } {
+    let .Some(project) = load_project(a.config, cwd)? else { fail no_project() }
+    let sa = ScanArgs {
+        rule: .None, inline_rules: .None, config: .None, allow_native: .None, overrides: Overrides { by_id: [], filter: a.filter.clone(), min: .Off },
+        input: Input { paths: [], globs: [], no_ignore: [], threads: 0, stdin: false }, interactive: false,
+        output: .Text(.Rich), include_metadata: false, update_all: false, color: false, before: 0, after: 0, max_results: .None,
+    }
+    let rules = load_rules(sa, .Some(project.clone()), langs, true)?
+    let s = ScanPlan { rules: rules, plans: [], unused: .Off, no_all: .Off }
+    let keep: Option<regex.Matcher> = .None
+    if a.filter is .Some(p) { keep = try { .Some(regex.Matcher.compile(p, budget: .Runtime)?) } catch { _ => .None } }
+    let cases: Vec<TestCase> = []
+    let base: Vec<Baseline> = []
+    if a.test_dir is .Some(d) { read_tests(std.path.join(cwd, d), a.snapshot_dir ?? "__snapshots__", keep, mut cases, mut base)? } else {
+        for t in project.tests { read_tests(std.path.join(project.dir, t.0), t.1, keep, mut cases, mut base)? }
+    }
+    let ink = Paint.new(a.color)
+    let (under, bold, off) = if a.color { ("\x1b[4m", "\x1b[1m", "\x1b[0m") } else { ("", "", "") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Running ${cases.len()} tests\n")
+    let details = std.bytes.Bytes.new()
+    let summary = ""
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let missing: u64 = 0
+    let ran: u64 = 0
+    let only_snapshots = true
+    for c in cases {
+        let r = s.rules.len()
+        for i in 0..s.rules.len() { if s.rules[i].info.id == c.id { r = i } }
+        if r == s.rules.len() { out.push_str("Configuration not found! ${c.id}\n"); missing += 1; continue }
+        if s.rules[r].info.severity == .Off && !a.include_off { continue }
+        let old: Vec<(str, str)> = []
+        for b in base { if b.id == c.id { old = b.snaps.clone() } }
+        let marks = ""
+        let good = true
+        let changed = false
+        let who = "$bold${c.id}$off"
+        for i in 0..c.valid.len() + c.invalid.len() {
+            let valid = i < c.valid.len()
+            let code = if valid { c.valid[i].clone() } else { c.invalid[i - c.valid.len()].clone() }
+            let snap = snapshot(s, r, code, "")
+            let before: Option<str> = .None
+            for o in old { if o.0 == code { before = .Some(o.1.clone()) } }
+            let st: Status = if valid { if snap.is_some() { .Noisy } else { .Pass } } else if snap.is_none() { .Missing }
+                else if a.skip_snapshots || before == snap { .Pass } else if a.update_all { .Updated } else { .Wrong }
+            match st {
+                .Pass => {}
+                .Noisy => { details.push_str("[${under}Noisy$off] Expect $who to report no issue, but some issues found in:\n\n"); push_code(mut details, code) }
+                .Missing => { details.push_str("[${under}Missing$off] Expect rule $who to report issues, but none found in:\n\n"); push_code(mut details, code) }
+                .Updated => {
+                    details.push_str("[${under}Updated$off] Rule $who's snapshot baseline has been updated.\n\n")
+                    push_code(mut details, code)
+                    let now = snap ?? ""
+                    let found = false
+                    for k in 0..old.len() { if old[k].0 == code { old[k].1 = now.clone(); found = true } }
+                    if !found { old.push((code.clone(), now)) }
+                    changed = true
+                }
+                .Wrong => {
+                    if before is .Some(b) {
+                        details.push_str("[${under}Wrong$off] $who snapshot is different from baseline.\n${ink.note}Diff:$off\n")
+                        print_diff(mut details, ink, std.bytes.of_str(b), std.bytes.of_str(snap ?? ""), 3)
+                    } else {
+                        details.push_str("[${under}Wrong$off] No $who baseline found.\n${ink.note}Generated Snapshot:$off\n")
+                        push_code(mut details, snap ?? "")
+                    }
+                    details.push_str("${ink.note}For Code:$off\n")
+                    push_code(mut details, code)
+                }
+            }
+            if st != .Pass { details.push_byte('\n') }
+            if !(st is .Pass | .Updated) { good = false; if st != .Wrong { only_snapshots = false } }
+            marks.push(match st { .Pass => ".", .Updated => "U", .Wrong => "W", .Missing => "M", .Noisy => "N" })
+            ran += 1
+        }
+        if changed {
+            old.sort_by { x, y => x.0.cmp(y.0) }
+            let text = "id: ${if plain_ok(c.id, false) { c.id.clone() } else { "'${c.id}'" }}\nsnapshots:\n"
+            for o in old {
+                text.push("  ")
+                if plain_ok(o.0, true) { text.push(o.0) } else { push_quoted(mut text, o.0) }
+                text.push(":\n${indented(o.1, "    ")}")
+            }
+            let dir = std.path.parent(c.snapshot_file) ?? "."
+            let _ = try std.sys.Fs.make_dir_all(dir)
+            if (try save_file(c.snapshot_file, std.bytes.of_str(text))).is_err() { fail Failure { title: "Cannot write file ${c.snapshot_file}", help: "Please check the permissions of the snapshot directory.", link: "", chain: [], code: 5 } }
+        }
+        if good { passed += 1 } else { failed += 1 }
+        let tag = if marks.is_empty() { if a.color { "\x1b[33mSKIP\x1b[0m" } else { "SKIP" } } else if good { if a.color { "\x1b[32mPASS\x1b[0m" } else { "PASS" } } else if a.color { "\x1b[1;41;37mFAIL\x1b[0m" } else { "FAIL" }
+        // Long results are counted by kind instead of one letter each.
+        if marks.len() > 40 {
+            let n = ""
+            for k in [("Pass", "."), ("Updated", "U"), ("Wrong", "W"), ("Missing", "M"), ("Noisy", "N")] {
+                let count: u64 = 0
+                for i in 0..marks.len() { if marks[i..i + 1] == k.1 { count += 1 } }
+                if count > 0 { if !n.is_empty() { n.push(", ") }; n.push("${k.0} × $count") }
+            }
+            marks = n
+        }
+        summary.push("$tag ${c.id}  $marks\n")
+    }
+    out.push_str("\n----------- Case Details -----------\n")
+    out.push_bytes(details)
+    out.push_str("$summary\n")
+    let ok = if a.color { "\x1b[32mok\x1b[0m" } else { "ok" }
+    if ran > 0 && failed == 0 { out.push_str("test result: $ok. $passed passed; 0 failed;\n") }
+    let text = if ran == 0 { "No test cases were run." } else { "test failed. $passed passed; $failed failed;" }
+    let bad = ran == 0 || failed > 0
+    if missing > 0 && bad { out.push_str("$text\n") }
+    let _ = try std.sys.Stdio.write_out(out)
+    if missing == 0 && !bad { return 0 }
+    if missing == 0 && ran > 0 && only_snapshots {
+        fail Failure { title: text, help: "Test failed due to mismatching snapshots. Run with `--update-all` to update all snapshots, or `--interactive` to update selectively.", link: "/guide/test-rule.html", chain: [], code: 4 }
+    }
+    fail Failure { title: if missing > 0 { "$missing test case(s) matched no rule." } else { text }, help: "You can use ast-grep playground to debug your rules and test cases.", link: "/playground.html", chain: [], code: 4 }
+}
+
+// ---- Scaffolding --------------------------------------------------------------------------------
+
+/// Create a file that must not exist yet.
+priv fn create(path: str, text: str, what: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    if std.sys.Fs.exists(path) ?? false { fail Failure { title: "File `$path` already exists.", help: "The item you want to create already exists. Try editing the existing file or create a new one with a different name?", link: "", chain: [], code: 17 } }
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")
+    if (try std.sys.write_text(path, text)).is_err() { fail Failure { title: "Cannot write file $path", help: "Please check the permissions of its folder.", link: "", chain: [], code: 5 } }
+    let _ = try std.sys.Stdio.write_out("Created $what at $path\n")
+}
+
+/// The `new` command, without prompts: what cannot be defaulted must be an argument.
+pub fn new_item(kind: str, name: Option<str>, lang: Option<str>, config: Option<str>, langs: Vec<LangDef>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let found = load_project(config, cwd)?
+    if kind == "project" {
+        if found.is_some() { fail Failure { title: "ast-grep project already exists.", help: "You are already inside a sub-folder of an ast-grep project. Try finding sgconfig.yml in ancestor directory?", link: "", chain: [], code: 17 } }
+        let _ = try std.sys.Stdio.write_out("Creating a new ast-grep project...\n")
+        for d in ["rules", "rule-tests", "utils"] { let _ = try std.sys.Fs.make_dir_all(std.path.join(cwd, d)); let _ = try std.sys.write_text(std.path.join(cwd, "$d/.gitkeep"), "") }
+        // Relative paths, so the project can be moved and shared.
+        if (try std.sys.write_text(std.path.join(cwd, "sgconfig.yml"), "ruleDirs:\n- rules\ntestConfigs:\n- testDir: rule-tests\nutilDirs:\n- utils\n")).is_err() { fail Failure { title: "Cannot write sgconfig.yml", help: "Please check the permissions of the current folder.", link: "", chain: [], code: 5 } }
+        let _ = try std.sys.Stdio.write_out("Your new ast-grep project has been created!\n")
+        return 0
+    }
+    let .Some(p) = found else { fail no_project() }
+    let .Some(id) = name else { fail Failure { title: "Insufficient command line argument provided to use `--yes` option.", help: "You need to provide the item name: `bdtg new $kind NAME`.", link: "/reference/cli.html", chain: [], code: 2 } }
+    if id.contains("/") || id is "" | "." | ".." { fail Failure { title: "`$id` cannot be used as a file name.", help: "Please choose a name without slashes.", link: "", chain: [], code: 2 } }
+    if kind == "test" {
+        if p.tests.is_empty() { fail Failure { title: "No test file directory is configured.", help: "Fail to create a test file because the project `sgconfig.yml` does not specify any test configuration.", link: "/reference/sgconfig.html", chain: [], code: 3 } }
+        create(std.path.join(std.path.join(p.dir, p.tests[0].0), "$id-test.yml"), "id: $id\nvalid:\n- \"valid code\"\ninvalid:\n- \"invalid code\"\n", "test")?
+        return 0
+    }
+    let .Some(l) = lang else { fail Failure { title: "Insufficient command line argument provided to use `--yes` option.", help: "You need to provide the language with `--lang`.", link: "/reference/cli.html", chain: [], code: 2 } }
+    let full = langs[(lang_of_name(langs, l) ?? fail Failure { title: "$l is not supported!", help: "Please choose a supported language.", link: "/reference/languages.html", chain: [], code: 2 }).to_u64()].name.clone()
+    if kind == "util" {
+        if p.util_dirs.is_empty() { fail Failure { title: "No util file directory is configured.", help: "Fail to create a utility rule because the project `sgconfig.yml` does not specify any utils directory.", link: "/reference/sgconfig.html", chain: [], code: 3 } }
+        create(std.path.join(std.path.join(p.dir, p.util_dirs[0]), "$id.yml"), "id: $id\nlanguage: $full\nrule:\n  pattern: Your Rule Pattern here...\n# utils: Extract repeated rule as local utility here.", "util")?
+        return 0
+    }
+    if p.rule_dirs.is_empty() { fail no_project() }
+    create(std.path.join(std.path.join(p.dir, p.rule_dirs[0]), "$id.yml"), "# yaml-language-server: $$schema=https://raw.githubusercontent.com/ast-grep/ast-grep/main/schemas/rule.json\n\nid: $id\nmessage: Add your rule message here....\nseverity: error # error, warning, info, hint\nlanguage: $full\nrule:\n  pattern: Your Rule Pattern here...\n# utils: Extract repeated rule as local utility here.\n# note: Add detailed explanation for the rule.", "rules")?
+    if p.tests.len() > 0 { return new_item("test", name, .None, config, langs, cwd)? }
+    0
+}

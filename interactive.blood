@@ -1,0 +1,79 @@
+namespace bdtg
+
+/// What the user answered so far in `--interactive` mode.
+pub struct Session { pub all: bool, pub quit: bool, pub editor: str }
+
+/// Ask for one of `keys`; end of input counts as `q`.
+priv fn ask(question: str, keys: str) -> u8 needs { std.sys.Stdio } {
+    loop {
+        let _ = try std.sys.Stdio.write_out("$question ")
+        let b = std.bytes.Bytes.new()
+        while std.bytes.count_byte(b.view_of(), '\n') == 0 { if (std.sys.Stdio.read_in(mut b) ?? 0) == 0 { return 'q' } }
+        let c = b.view_of()[0]
+        if c == '\n' || c == '\r' { return '\n' }
+        if keys.contains(std.text.from_utf8_slice([c]) ?? "?") { return c }
+        let _ = try std.sys.Stdio.write_out("Unrecognized command, try again?\n")
+    }
+}
+
+/// Open the editor on the zero-based `line` of `path`.
+priv fn edit_file(editor: str, path: str, line: u64) needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(editor)
+    cmd.args = ["+${line + 1}", path.clone()]
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if done.is_none() { std.sys.Stdio.eprintln("Error: Cannot open file in editor.\nHelp: Fail to open file in $editor. Please check whether `$$EDITOR` is set.") }
+}
+
+/// Show each fixable finding and keep the ones the user accepts, with the chosen alternative first.
+pub fn choose(mut s: Session, ink: Paint, path: str, t: Tree, found: Vec<Found>, titles: Vec<str>, context: u64) -> Vec<Found> needs { std.sys.Process, std.sys.Stdio } {
+    let out: Vec<Found> = []
+    let covered: u32 = 0
+    let c = Cursor.new()
+    for i in 0..found.len() {
+        if s.quit { break }
+        let f = found[i].clone()
+        if f.edits.is_empty() || f.edits[0].start < covered { continue }
+        let pick: u64 = 0
+        while !s.all {
+            let screen = std.bytes.Bytes.new()
+            print_path(mut screen, ink, path)
+            if !titles[i].is_empty() { screen.push_str("${titles[i]}\n") }
+            let one = f.clone()
+            one.edits = [f.edits[pick].clone()]
+            let next = std.bytes.Bytes.new()
+            let _ = apply_edits(t.src, [one], mut next)
+            print_diff(mut screen, ink, t.src, next, context)
+            let _ = try std.sys.Stdio.write_out(screen)
+            if f.edits.len() > 1 { let _ = try std.sys.Stdio.write_out("Fix ${pick + 1}/${f.edits.len()}: ${f.edits[pick].title ?? ""}\n") }
+            let k = ask(if f.edits.len() > 1 { "Accept? (Yes[y], No[n], Next fix[t], Accept All[a], Quit[q], Edit[e])" } else { "Accept? (Yes[y], No[n], Accept All[a], Quit[q], Edit[e])" }, "yntaqe")
+            match k {
+                't' => { pick = (pick + 1) % f.edits.len(); continue }
+                'a' => { s.all = true }
+                'q' => { s.quit = true }
+                'n' => { pick = std.u64.MAX }
+                'e' => { c.seek(t.src, f.start.to_u64()); edit_file(s.editor, path, c.line); return [] }
+                'y' => {}
+                _ => { continue }
+            }
+            break
+        }
+        if s.quit || pick == std.u64.MAX { continue }
+        let kept = f.clone()
+        kept.edits = [f.edits[pick].clone()]
+        covered = kept.edits[0].end
+        out.push(kept)
+    }
+    out
+}
+
+/// After showing findings that have no fix: continue, quit, or edit the file.
+pub fn pause(mut s: Session, path: str, line: u64) needs { std.sys.Process, std.sys.Stdio } {
+    if s.all { return }
+    match ask("Next[enter], Quit[q], Edit[e]", "qe") {
+        'q' => { s.quit = true }
+        'e' => { edit_file(s.editor, path, line) }
+        _ => {}
+    }
+}

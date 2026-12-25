@@ -1,0 +1,63 @@
+namespace bdtg
+
+/// Findings of `yaml` in `src` as `text -> fix (message)` lines.
+priv fn scan_text(yaml: str, src: str) -> str needs { TreeSitter } fails { RuleError } {
+    let langs = builtin_langs()
+    let rules = parse_rules(yaml, langs, [])?
+    let plans: Vec<LangPlan> = []
+    for l in 0..langs.len() { plans.push(plan(rules, l.to_u32())) }
+    let s = ScanPlan { rules: rules, plans: plans, unused: .Hint, no_all: .Off }
+    let t = parse(s.rules[0].lang, std.bytes.of_str(src), [])
+    let out = ""
+    for h in scan_tree(s, t, "a.ts") {
+        for f in h.found {
+            out.push(std.text.from_utf8_slice(t.src[f.start.to_u64()..f.end.to_u64()]) ?? "?")
+            if f.edits.len() > 0 { out.push(" -> ${std.text.from_utf8_slice(f.edits[0].text) ?? "?"}") }
+            out.push(" (${f.message});")
+        }
+    }
+    out
+}
+
+priv fn rule_failure_text(yaml: str) -> str needs { TreeSitter } {
+    try { let _ = scan_text(yaml, "")?; "accepted" } catch { RuleError { chain } => std.text.join(chain, " | ") }
+}
+
+test "rules" {
+    provide { TreeSitter } {
+        let head = "id: t\nlanguage: ts\nmessage: \"$$A\"\n"
+        assert scan_text("${head}rule: {pattern: foo($$A), inside: {kind: function_declaration, stopBy: end}}", "foo(1); function f() { foo(2) }")? == "foo(2) (2);"
+        assert scan_text("${head}rule: {kind: number, nthChild: {position: 2n, reverse: true}, inside: {kind: arguments}}", "f(1, 2, 3)")? == "2 ();"
+        assert scan_text("${head}rule: {pattern: $$A + $$B}\nconstraints: {B: {regex: ^x}}", "1 + x1; 2 + y")? == "1 + x1 (1);"
+        assert scan_text("${head}rule: {kind: \"call_expression > identifier\"}", "f(g(x))")? == "f ();g ();"
+        // A failed branch of `any` must not leave captures behind.
+        assert scan_text("${head}rule: {any: [{all: [{pattern: f($$A)}, {regex: zzz}]}, {pattern: f($$B)}]}", "f(1)")? == "f(1) ();"
+        assert rule_failure_text("id: t\nlanguage: ts\nrule: {has: {kind: number}}") == "Rule must specify a set of AST kinds to match. Try adding `kind` rule."
+        assert rule_failure_text("id: t\nlanguage: ts\nrule: {pattern: f($$A)}\nfix: $$B") == "Undefined meta var `B` used in `fix`."
+    }
+}
+
+test "fixes and transforms" {
+    provide { TreeSitter } {
+        let head = "id: t\nlanguage: ts\nmessage: m\n"
+        assert scan_text("${head}rule: {pattern: f($$A)}\ntransform: {N: {convert: {source: $$A, toCase: snakeCase}}, S: \"substring($$N, startChar=-3)\"}\nfix: $$N $$S", "f(fooBarBaz)")? == "f(fooBarBaz) -> foo_bar_baz baz (m);"
+        assert scan_text("${head}rule: {pattern: \"[$$$$$$L]\"}\nrewriters: [{id: n, rule: {pattern: $$N, kind: number}, fix: <$$N>}]\ntransform: {R: {rewrite: {source: $$$$$$L, rewriters: [n], joinBy: \"+\"}}}\nfix: $$R", "[1, 2]")? == "[1, 2] -> <1>+<2> (m);"
+        // Captured blocks move to the indentation of the place they are inserted at.
+        assert scan_text("${head}rule: {pattern: \"if ($$A) { $$$$$$B }\"}\nfix: |-\n  w(() => {\n      $$$$$$B\n  })", "  if (x) {\n    a;\n    b\n  }")? == "if (x) {\n    a;\n    b\n  } -> w(() => {\n      a;\n      b\n  }) (m);"
+    }
+}
+
+test "suppressions" {
+    provide { TreeSitter } {
+        let rule = "id: t\nlanguage: ts\nmessage: m\nrule: {pattern: f($$A)}"
+        assert scan_text(rule, "x()\n// ast-grep-ignore\nf(1)\nf(2)")? == "f(2) (m);"
+        assert scan_text(rule, "x()\n// ast-grep-ignore: other\nf(1)")? == "f(1) (m);// ast-grep-ignore: other ->  (Unused 'ast-grep-ignore' directive.);"
+        assert scan_text(rule, "// ast-grep-ignore\n\nf(1)")? == ""
+    }
+}
+
+test "an+b" {
+    assert parse_an_b("2n + 1")? == (2i64, 1i64)
+    assert parse_an_b("-n+3")? == (-1i64, 3i64)
+    assert parse_an_b("4")? == (0i64, 4i64)
+}

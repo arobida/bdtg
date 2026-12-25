@@ -1,0 +1,802 @@
+namespace bdtg
+
+/// Why a rule was rejected, outermost message first, worded like ast-grep's error chain.
+pub struct RuleError { pub chain: Vec<str> }
+
+pub fn rule_error(msg: str) -> RuleError { RuleError { chain: [msg.clone()] } }
+
+/// `inner` as the cause of `msg`.
+pub fn caused(msg: str, inner: RuleError) -> RuleError {
+    let chain: Vec<str> = [msg.clone()]
+    for m in inner.chain { chain.push(m.clone()) }
+    RuleError { chain: chain }
+}
+
+@derive(Copy, Eq)
+pub enum RuleTag { Pattern, Kind, Regex, NthChild, Range, Inside, Has, Precedes, Follows, All, Any, Not, Matches, Call, Param }
+
+@derive(Copy, Eq)
+pub enum StopTag { Neighbor, End, Rule }
+
+/// Node kinds a rule can match, indexed by kind id with `ERROR` last; `any` when unrestricted.
+pub struct Kinds { pub any: bool, pub has: Vec<bool> }
+
+@inline
+pub fn Kinds.contains(k: Kinds, kind: u16) -> bool {
+    if k.any { return true }
+    let i = kind.to_u64()
+    if i + 1 < k.has.len() { k.has[i] } else { kind == 65535 && k.has[k.has.len() - 1] }
+}
+
+/// One rule in the arena. Which fields matter depends on `tag`; `kids` index `RuleSet.nodes`.
+priv struct RuleNode {
+    pub tag: RuleTag
+    /// Index into patterns or regexes; the kind id; the interned name of a utility or parameter.
+    pub data: u32
+    pub kids: Vec<u32>
+    pub kinds: Kinds
+    pub stop: StopTag
+    pub stop_rule: u32
+    pub field: u16
+    /// nthChild: `step`n + `offset`, counted from the end when `reverse`.
+    pub step: i64
+    pub offset: i64
+    pub reverse: bool
+    /// range: start line, start column, end line, end column; a missing column is `u64.MAX`.
+    pub range: Vec<u64>
+    /// Call: parameter names, parallel to `kids`.
+    pub params: Vec<u32>
+}
+
+/// A named rule. Global utilities carry their own constraints; `core` is `NO_NODE` for local ones.
+pub struct Util { pub name: u32, pub root: u32, pub core: u32, pub params: Vec<u32>, pub global: bool }
+
+/// A rule with constraints on its captures.
+pub struct Core { pub root: u32, pub constraints: Vec<(u32, u32)>, pub kinds: Kinds, pub utils: Vec<u32> }
+
+/// Compiled rules for one language. Everything a rule refers to lives in the same set.
+pub struct RuleSet {
+    pub lang: u32
+    pub expando: str
+    pub names: Names
+    pub nodes: Vec<RuleNode>
+    pub patterns: Vec<Pattern>
+    pub regexes: Vec<regex.Matcher>
+    pub utils: Vec<Util>
+    pub cores: Vec<Core>
+    kind_total: u64
+    /// Parameters of the global utility being compiled.
+    params: Vec<u32>
+}
+
+pub fn RuleSet.new(lang: u32, expando: str) -> RuleSet needs { TreeSitter } {
+    RuleSet {
+        lang: lang, expando: expando.clone(), names: Names { list: [] }, nodes: [], patterns: [], regexes: [], utils: [], cores: [],
+        kind_total: TreeSitter.kind_count(lang).to_u64(), params: [],
+    }
+}
+
+priv fn any_kind() -> Kinds { Kinds { any: true, has: [] } }
+
+priv fn RuleSet.one_kind(rs: RuleSet, kind: u16) -> Kinds {
+    let has = Vec.filled<bool>(rs.kind_total + 1, false)
+    has[if kind == 65535 { rs.kind_total } else { kind.to_u64() }] = true
+    Kinds { any: false, has: has }
+}
+
+priv fn RuleSet.meet(rs: RuleSet, kids: Vec<u32>) -> Kinds {
+    let out = any_kind()
+    for k in kids {
+        let ks = rs.nodes[k.to_u64()].kinds.clone()
+        if ks.any { continue }
+        if out.any { out = ks } else { for i in 0..out.has.len() { out.has[i] = out.has[i] && ks.has[i] } }
+    }
+    out
+}
+
+priv fn RuleSet.join(rs: RuleSet, kids: Vec<u32>) -> Kinds {
+    let out = Kinds { any: false, has: Vec.filled<bool>(rs.kind_total + 1, false) }
+    for k in kids {
+        if rs.nodes[k.to_u64()].kinds.any { return any_kind() }
+        for i in 0..out.has.len() { if rs.nodes[k.to_u64()].kinds.has[i] { out.has[i] = true } }
+    }
+    out
+}
+
+priv fn RuleSet.add(mut rs: RuleSet, tag: RuleTag, data: u32, kids: Vec<u32>, kinds: Kinds) -> u32 {
+    rs.nodes.push(RuleNode {
+        tag: tag, data: data, kids: kids.clone(), kinds: kinds.clone(), stop: .Neighbor, stop_rule: 0, field: 0,
+        step: 0, offset: 0, reverse: false, range: [], params: [],
+    })
+    (rs.nodes.len() - 1).to_u32()
+}
+
+priv fn RuleSet.add_all(mut rs: RuleSet, kids: Vec<u32>) -> u32 { rs.add(.All, 0, kids, rs.meet(kids)) }
+
+priv fn RuleSet.add_kind(mut rs: RuleSet, name: str) -> u32 needs { TreeSitter } fails { RuleError } {
+    let kind = kind_of(rs.lang, name)
+    if kind == 0 { fail caused("Invalid Kind", rule_error("Kind `$name` is invalid.")) }
+    rs.add(.Kind, kind, [], rs.one_kind(kind.to_u16()))
+}
+
+// ---- nthChild -----------------------------------------------------------------------------------
+
+/// Parse CSS `An+B` into `(step, offset)`.
+pub fn parse_an_b(src: str) -> (i64, i64) fails { RuleError } {
+    let step: i64 = 0
+    let sign: i64 = 1
+    let num: i64 = 0
+    // 0 nothing yet, 1 just read `n`, 2 sign, 3 number
+    let state: u8 = 0
+    let seen_n = false
+    for c in src.chars() {
+        if c == ' ' || (c >= 9 && c <= 13) { continue }
+        let digit = c >= '0' && c <= '9'
+        let is_n = c == 'n' || c == 'N'
+        if !digit && !is_n && c != '+' && c != '-' {
+            let t = ""
+            t.push_char(c)
+            fail rule_error("Illegal character $t encountered")
+        }
+        if c == '+' || c == '-' {
+            if state >= 2 { fail rule_error("Invalid syntax") }
+            state = 2
+            sign = if c == '+' { 1 } else { -1 }
+            num = 0
+        } else if digit {
+            if state == 1 { fail rule_error("Invalid syntax") }
+            num = num * 10 + (c - '0').to_i64()
+            if num > 2147483648 { fail rule_error("Number is too large") }
+            state = 3
+        } else {
+            if seen_n { fail rule_error("Invalid syntax") }
+            step = if state == 3 { sign * num } else { sign }
+            if step > 2147483647 { fail rule_error("Number is too large") }
+            seen_n = true
+            num = 0
+            state = 1
+        }
+    }
+    if state == 0 || state == 2 { fail rule_error("Invalid syntax") }
+    if sign * num > 2147483647 { fail rule_error("Number is too large") }
+    (step, sign * num)
+}
+
+// ---- ESQuery-style selectors --------------------------------------------------------------------
+
+priv enum Tok { End, Ident(str), Combinator(u8), Dot, Colon, Left, Right, Comma }
+
+priv struct SelInput { pub src: Vec<u8>, pub at: u64, pub peeked: Option<Tok> }
+
+priv fn is_ident(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-' }
+
+priv fn SelInput.skip_space(mut s: SelInput) { while s.at < s.src.len() && s.src[s.at] == ' ' { s.at += 1 } }
+
+priv fn SelInput.lex(mut s: SelInput) -> Tok fails { RuleError } {
+    if s.at >= s.src.len() { return .End }
+    let c = s.src[s.at]
+    if c == ' ' {
+        s.skip_space()
+        if s.at < s.src.len() && s.src[s.at] is '+' | '~' | '>' | ')' | ',' { return s.lex()? }
+        return .Combinator(' ')
+    }
+    if is_ident(c) {
+        let from = s.at
+        while s.at < s.src.len() && (is_ident(s.src[s.at]) || (s.src[s.at] >= '0' && s.src[s.at] <= '9')) { s.at += 1 }
+        return .Ident(std.text.from_utf8_slice(s.src[from..s.at]) ?? "")
+    }
+    s.at += 1
+    match c {
+        '+' | '~' | '>' => { s.skip_space(); .Combinator(c) }
+        '(' => { s.skip_space(); .Left }
+        ',' => { s.skip_space(); .Comma }
+        '.' => .Dot,
+        ':' => .Colon,
+        ')' => .Right,
+        _ => {
+            let bad = std.text.from_utf8_slice([c]) ?? "?"
+            fail rule_error("Illegal character $bad encountered")
+        }
+    }
+}
+
+priv fn SelInput.peek(mut s: SelInput) -> Tok fails { RuleError } {
+    if s.peeked is .Some(t) { return t.clone() }
+    let t = s.lex()?
+    s.peeked = .Some(t.clone())
+    t
+}
+
+priv fn SelInput.next(mut s: SelInput) -> Tok fails { RuleError } {
+    let t = s.peek()?
+    s.peeked = .None
+    t
+}
+
+priv fn SelInput.done(s: SelInput) -> bool { s.at >= s.src.len() && (s.peeked.is_none() || s.peeked is .Some(.End)) }
+
+pub fn RuleSet.relation(mut rs: RuleSet, tag: RuleTag, inner: u32, stop: StopTag) -> u32 {
+    let id = rs.add(tag, 0, [inner], any_kind())
+    rs.nodes[id.to_u64()].stop = stop
+    id
+}
+
+priv fn RuleSet.sel_list(mut rs: RuleSet, mut s: SelInput) -> u32 needs { TreeSitter } fails { RuleError } {
+    let rules: Vec<u32> = []
+    while !s.done() {
+        rules.push(rs.sel_complex(mut s)?)
+        if s.peek()? is .Comma { let _ = s.next()? } else if !s.done() { break }
+    }
+    rs.add(.Any, 0, rules, rs.join(rules))
+}
+
+priv fn RuleSet.sel_complex(mut rs: RuleSet, mut s: SelInput) -> u32 needs { TreeSitter } fails { RuleError } {
+    let rule = rs.sel_compound(mut s)?
+    while s.peek()? is .Combinator(c) {
+        let _ = s.next()?
+        let next = rs.sel_compound(mut s)?
+        let rel = match c {
+            '>' => rs.relation(.Inside, rule, .Neighbor),
+            '+' => rs.relation(.Follows, rule, .Neighbor),
+            '~' => rs.relation(.Follows, rule, .End),
+            _ => rs.relation(.Inside, rule, .End),
+        }
+        rule = rs.add_all([next, rel])
+    }
+    rule
+}
+
+priv fn RuleSet.sel_compound(mut rs: RuleSet, mut s: SelInput) -> u32 needs { TreeSitter } fails { RuleError } {
+    let rules: Vec<u32> = []
+    if s.peek()? is .Ident(name) {
+        let _ = s.next()?
+        rules.push(rs.add_kind(name)?)
+    }
+    loop {
+        match s.peek()? {
+            .Dot => { fail rule_error("class-selector is not supported yet") }
+            .Colon => { rules.push(rs.sel_pseudo(mut s)?) }
+            _ => { break }
+        }
+    }
+    if rules.is_empty() { fail rule_error("Missing Selector") }
+    rs.add_all(rules)
+}
+
+priv fn RuleSet.sel_pseudo(mut rs: RuleSet, mut s: SelInput) -> u32 needs { TreeSitter } fails { RuleError } {
+    let _ = s.next()?
+    let name = match s.next()? { .Ident(n) => n, _ => fail rule_error("Unexpected token") }
+    if !(s.next()? is .Left) { fail rule_error("Expected '(' after pseudo-class") }
+    let rule: u32 = match name {
+        "has" => {
+            let direct = s.peek()? is .Combinator('>')
+            if direct { let _ = s.next()? }
+            let inner = rs.sel_complex(mut s)?
+            rs.relation(.Has, inner, if direct { .Neighbor } else { .End })
+        }
+        "not" => { let inner = rs.sel_complex(mut s)?; rs.add(.Not, 0, [inner], any_kind()) }
+        "is" => rs.sel_list(mut s)?,
+        "nth-child" | "nth-last-child" => {
+            let from = s.at
+            while s.at < s.src.len() && ((s.src[s.at] >= '0' && s.src[s.at] <= '9') || s.src[s.at] is 'n' | 'N' | '+' | '-' | ' ') { s.at += 1 }
+            let (step, offset) = parse_an_b(std.text.from_utf8_slice(s.src[from..s.at]) ?? "") catch { RuleError { chain } => fail caused("Invalid nth-child", RuleError { chain }) }
+            let kids: Vec<u32> = []
+            if s.peek()? is .Ident("of") {
+                let _ = s.next()?
+                s.skip_space()
+                kids.push(rs.sel_complex(mut s)?)
+            }
+            let id = rs.add(.NthChild, 0, kids, rs.meet(kids))
+            rs.nodes[id.to_u64()].step = step
+            rs.nodes[id.to_u64()].offset = offset
+            rs.nodes[id.to_u64()].reverse = name == "nth-last-child"
+            id
+        }
+        _ => fail rule_error("Unknown pseudo-class '$name'"),
+    }
+    if !(s.next()? is .Right) { fail rule_error("Expected ')' to close pseudo-class") }
+    rule
+}
+
+/// Compile a `kind` value: a plain kind name or a selector such as `call_expression > identifier`.
+pub fn RuleSet.selector(mut rs: RuleSet, src: str) -> u32 needs { TreeSitter } fails { RuleError } {
+    let s = SelInput { src: std.bytes.of_str(src.trim()), at: 0, peeked: .None }
+    let id = rs.sel_list(mut s)?
+    if !s.done() { fail rule_error("Unexpected token") }
+    id
+}
+
+// ---- Compiling YAML -----------------------------------------------------------------------------
+
+/// The scalar text of `id`, or an error naming the field.
+pub fn yaml_text(d: yaml.Doc, id: yaml.NodeId, field: str) -> str fails { RuleError } {
+    let r = d.resolve(id) ?? id
+    d.as_str(r) ?? fail rule_error("invalid type for `$field`, expected a string")
+}
+
+pub fn yaml_items(d: yaml.Doc, id: yaml.NodeId, field: str) -> Vec<yaml.NodeId> fails { RuleError } {
+    let r = d.resolve(id) ?? id
+    if !(d.kind(r) is .Seq) { fail rule_error("invalid type for `$field`, expected a sequence") }
+    let out: Vec<yaml.NodeId> = []
+    for i in 0..d.child_count(r) { if d.at(r, i) is .Some(c) { out.push(c) } }
+    out
+}
+
+/// Key and value nodes of a mapping.
+pub fn yaml_pairs(d: yaml.Doc, id: yaml.NodeId, field: str) -> Vec<(str, yaml.NodeId)> fails { RuleError } {
+    let r = d.resolve(id) ?? id
+    if !(d.kind(r) is .Map) { fail rule_error("invalid type for `$field`, expected a mapping") }
+    let out: Vec<(str, yaml.NodeId)> = []
+    let key = d.first_child(r)
+    while key is .Some(k) {
+        let .Some(v) = d.next_child(r, k) else { break }
+        out.push((yaml_text(d, k, field)?, v))
+        key = d.next_child(r, v)
+    }
+    out
+}
+
+pub struct Fields { pub pairs: Vec<(str, yaml.NodeId)> }
+
+pub fn Fields.get(f: Fields, key: str) -> Option<yaml.NodeId> {
+    for p in f.pairs { if p.0 == key { return .Some(p.1) } }
+    .None
+}
+
+priv fn RuleSet.yaml_pattern(mut rs: RuleSet, d: yaml.Doc, id: yaml.NodeId) -> u32 needs { TreeSitter } fails { RuleError } {
+    let r = d.resolve(id) ?? id
+    let context = ""
+    let selector: Option<str> = .None
+    let strictness: Strictness = .Smart
+    if d.kind(r) is .Map {
+        let found = false
+        for p in yaml_pairs(d, r, "pattern")? {
+            match p.0 {
+                "context" => { context = yaml_text(d, p.1, "context")?; found = true }
+                "selector" => { selector = .Some(yaml_text(d, p.1, "selector")?) }
+                "strictness" => {
+                    let s = yaml_text(d, p.1, "strictness")?
+                    strictness = Strictness.parse(s) ?? fail rule_error("unknown variant `$s`, expected one of `cst`, `smart`, `ast`, `relaxed`, `signature`, `template`")
+                }
+                _ => { fail rule_error("data did not match any variant of untagged enum PatternStyle") }
+            }
+        }
+        if !found { fail rule_error("data did not match any variant of untagged enum PatternStyle") }
+    } else { context = yaml_text(d, r, "pattern")? }
+    let p = match try Pattern.compile(rs.lang, rs.expando, context, selector, strictness, mut rs.names) {
+        .Ok(p) => p,
+        .Err(e) => fail caused("Rule contains invalid pattern matcher.", rule_error(e.message())),
+    }
+    let kinds = if p.kind() is .Some(k) { rs.one_kind(k) } else { any_kind() }
+    rs.patterns.push(move p)
+    rs.add(.Pattern, (rs.patterns.len() - 1).to_u32(), [], kinds)
+}
+
+priv fn RuleSet.yaml_nth(mut rs: RuleSet, d: yaml.Doc, id: yaml.NodeId) -> u32 needs { TreeSitter } fails { RuleError } {
+    let r = d.resolve(id) ?? id
+    let position = r
+    let kids: Vec<u32> = []
+    let reverse = false
+    if d.kind(r) is .Map {
+        let found = false
+        for p in yaml_pairs(d, r, "nthChild")? {
+            match p.0 {
+                "position" => { position = d.resolve(p.1) ?? p.1; found = true }
+                "ofRule" => { kids.push(rs.yaml_rule(d, p.1) catch { RuleError { chain } => fail caused("Invalid ofRule", RuleError { chain }) }) }
+                "reverse" => { reverse = d.as_bool(p.1) ?? fail rule_error("invalid type for `reverse`, expected a boolean") }
+                _ => {}
+            }
+        }
+        if !found { fail rule_error("data did not match any variant of untagged enum SerializableNthChild") }
+    }
+    let (step, offset) = parse_an_b(yaml_text(d, position, "nthChild")?)?
+    let id = rs.add(.NthChild, 0, kids, rs.meet(kids))
+    rs.nodes[id.to_u64()].step = step
+    rs.nodes[id.to_u64()].offset = offset
+    rs.nodes[id.to_u64()].reverse = reverse
+    id
+}
+
+priv fn RuleSet.yaml_range(mut rs: RuleSet, d: yaml.Doc, id: yaml.NodeId) -> u32 fails { RuleError } {
+    let at: Vec<u64> = []
+    let top = Fields { pairs: yaml_pairs(d, id, "range")? }
+    for side in ["start", "end"] {
+        let pos = Fields { pairs: yaml_pairs(d, top.get(side) ?? fail rule_error("missing field `$side`"), side)? }
+        at.push(d.as_u64(pos.get("line") ?? fail rule_error("missing field `line`")) ?? fail rule_error("invalid type for `line`, expected a number"))
+        at.push(if pos.get("column") is .Some(c) { d.as_u64(c) ?? fail rule_error("invalid type for `column`, expected a number") } else { std.u64.MAX })
+    }
+    if at[0] > at[2] || (at[0] == at[2] && at[1] != std.u64.MAX && at[3] != std.u64.MAX && at[1] > at[3]) {
+        fail caused("Rule contains invalid range matcher.", rule_error("The start position must be before the end position."))
+    }
+    let id = rs.add(.Range, 0, [], any_kind())
+    rs.nodes[id.to_u64()].range = at
+    id
+}
+
+pub fn RuleSet.yaml_relation(mut rs: RuleSet, tag: RuleTag, d: yaml.Doc, id: yaml.NodeId) -> u32 needs { TreeSitter } fails { RuleError } {
+    let pairs = yaml_pairs(d, id, "relational rule")?
+    let rest: Vec<(str, yaml.NodeId)> = []
+    let stop: StopTag = .Neighbor
+    let stop_rule: u32 = 0
+    let field: u16 = 0
+    for p in pairs {
+        match p.0 {
+            "stopBy" => {
+                let s = d.resolve(p.1) ?? p.1
+                if d.kind(s) is .Map { stop = .Rule; stop_rule = rs.yaml_rule(d, s)? } else {
+                    match yaml_text(d, s, "stopBy")? {
+                        "neighbor" => {}
+                        "end" => { stop = .End }
+                        v => { fail rule_error("unknown variant `$v`, expected `neighbor`, `end` or a rule object") }
+                    }
+                }
+            }
+            "field" => {
+                if tag is .Precedes | .Follows { fail rule_error("field is only supported in has/inside.") }
+                let name = yaml_text(d, p.1, "field")?
+                field = TreeSitter.field_id(rs.lang, std.bytes.of_str(name)).to_u16()
+                if field == 0 { fail rule_error("Relational rule contains invalid field $name.") }
+            }
+            _ => { rest.push((p.0.clone(), p.1)) }
+        }
+    }
+    let inner = rs.yaml_fields(d, Fields { pairs: rest })?
+    let id = rs.relation(tag, inner, stop)
+    rs.nodes[id.to_u64()].stop_rule = stop_rule
+    rs.nodes[id.to_u64()].field = field
+    id
+}
+
+pub fn RuleSet.find_util(rs: RuleSet, name: u32) -> Option<u32> {
+    // Later entries shadow earlier ones: local utilities are added after global ones.
+    let i = rs.utils.len()
+    while i > 0 { i -= 1; if rs.utils[i].name == name { return .Some(i.to_u32()) } }
+    .None
+}
+
+priv fn reference_error(msg: str) -> RuleError { caused("Rule contains invalid matches reference.", rule_error(msg)) }
+pub fn call_error(msg: str) -> RuleError { caused("Rule contains invalid utils.", rule_error(msg)) }
+
+priv fn RuleSet.yaml_matches(mut rs: RuleSet, d: yaml.Doc, id: yaml.NodeId) -> u32 needs { TreeSitter } fails { RuleError } {
+    let r = d.resolve(id) ?? id
+    if !(d.kind(r) is .Map) {
+        let text = yaml_text(d, r, "matches")?
+        let name = rs.names.intern(text)
+        if rs.params.contains(name) { return rs.add(.Param, name, [], any_kind()) }
+        // A utility that is not compiled yet can only be reached through a relational rule.
+        let kinds = if rs.find_util(name) is .Some(u) { rs.nodes[rs.utils[u.to_u64()].root.to_u64()].kinds.clone() } else { any_kind() }
+        return rs.add(.Matches, name, [], kinds)
+    }
+    let calls: Vec<u32> = []
+    for call in yaml_pairs(d, r, "matches")? {
+        let callee = call.0.clone()
+        let name = rs.names.intern(callee)
+        if rs.params.contains(name) { fail call_error("Utility parameter `$callee` cannot be called with arguments.") }
+        let .Some(u) = rs.find_util(name) else { fail reference_error("Rule `$callee` is not defined.") }
+        let params = rs.utils[u.to_u64()].params.clone()
+        if params.is_empty() { fail call_error("Utility `$callee` does not accept arguments.") }
+        let given: Vec<u32> = []
+        let kids: Vec<u32> = []
+        for arg in yaml_pairs(d, call.1, callee)? {
+            let pn = rs.names.intern(arg.0)
+            if !params.contains(pn) { fail call_error("Parameterized utility `$callee` does not declare argument `${arg.0}`.") }
+            given.push(pn)
+            kids.push(rs.yaml_rule(d, arg.1)?)
+        }
+        for p in params { if !given.contains(p) { fail call_error("Parameterized utility `$callee` is missing argument `${rs.names.list[p.to_u64()]}`.") } }
+        let kinds = rs.nodes[rs.utils[u.to_u64()].root.to_u64()].kinds.clone()
+        let c = rs.add(.Call, name, kids, kinds)
+        rs.nodes[c.to_u64()].params = given
+        calls.push(c)
+    }
+    if calls.is_empty() { fail call_error("Utility call must contain at least one callee.") }
+    if calls.len() == 1 { calls[0] } else { rs.add_all(calls) }
+}
+
+/// Compile a rule object.
+pub fn RuleSet.yaml_rule(mut rs: RuleSet, d: yaml.Doc, id: yaml.NodeId) -> u32 needs { TreeSitter } fails { RuleError } {
+    rs.yaml_fields(d, Fields { pairs: yaml_pairs(d, id, "rule")? })?
+}
+
+priv fn RuleSet.yaml_fields(mut rs: RuleSet, d: yaml.Doc, f: Fields) -> u32 needs { TreeSitter } fails { RuleError } {
+    for p in f.pairs {
+        if !(p.0 is "pattern" | "kind" | "regex" | "nthChild" | "range" | "inside" | "has" | "precedes" | "follows" | "all" | "any" | "not" | "matches") {
+            fail rule_error("unknown field `${p.0}`, expected one of `pattern`, `kind`, `regex`, `nthChild`, `range`, `inside`, `has`, `precedes`, `follows`, `all`, `any`, `not`, `matches`")
+        }
+    }
+    // This order decides which sub-rule binds a variable first; relational rules must come last.
+    let out: Vec<u32> = []
+    if f.get("pattern") is .Some(v) { out.push(rs.yaml_pattern(d, v)?) }
+    if f.get("kind") is .Some(v) {
+        out.push(rs.selector(yaml_text(d, v, "kind")?) catch { RuleError { chain } => fail caused("Rule contains invalid kind matcher.", RuleError { chain }) })
+    }
+    if f.get("regex") is .Some(v) {
+        let src = yaml_text(d, v, "regex")?
+        let re = regex.Matcher.compile(src, budget: .Runtime) catch {
+            regex.Refused { why, .. } => fail caused("Rule contains invalid regex matcher.", caused("Parsing text matcher fails.", rule_error(why)))
+        }
+        rs.regexes.push(move re)
+        out.push(rs.add(.Regex, (rs.regexes.len() - 1).to_u32(), [], any_kind()))
+    }
+    if f.get("nthChild") is .Some(v) {
+        out.push(rs.yaml_nth(d, v) catch { RuleError { chain } => fail caused("Rule contains invalid nthChild.", RuleError { chain }) })
+    }
+    if f.get("range") is .Some(v) { out.push(rs.yaml_range(d, v)?) }
+    if f.get("all") is .Some(v) {
+        let kids: Vec<u32> = []
+        for c in yaml_items(d, v, "all")? { kids.push(rs.yaml_rule(d, c)?) }
+        out.push(rs.add_all(kids))
+    }
+    if f.get("any") is .Some(v) {
+        let kids: Vec<u32> = []
+        for c in yaml_items(d, v, "any")? { kids.push(rs.yaml_rule(d, c)?) }
+        out.push(rs.add(.Any, 0, kids, rs.join(kids)))
+    }
+    if f.get("not") is .Some(v) { let k = rs.yaml_rule(d, v)?; out.push(rs.add(.Not, 0, [k], any_kind())) }
+    if f.get("matches") is .Some(v) { out.push(rs.yaml_matches(d, v)?) }
+    if f.get("inside") is .Some(v) { out.push(rs.yaml_relation(.Inside, d, v)?) }
+    if f.get("has") is .Some(v) { out.push(rs.yaml_relation(.Has, d, v)?) }
+    if f.get("precedes") is .Some(v) { out.push(rs.yaml_relation(.Precedes, d, v)?) }
+    if f.get("follows") is .Some(v) { out.push(rs.yaml_relation(.Follows, d, v)?) }
+    if out.is_empty() { fail rule_error("Rule must have one positive matcher.") }
+    if out.len() == 1 { out[0] } else { rs.add_all(out) }
+}
+
+// ---- Matching -----------------------------------------------------------------------------------
+
+/// Match rule `r` at node `n`. On success returns the node it settled on and keeps captures; on
+/// failure `e` is unchanged.
+pub fn RuleSet.matches(rs: RuleSet, r: u32, t: Tree, n: u32, mut e: Env) -> Option<u32> {
+    let rule = rs.nodes[r.to_u64()]
+    let node = t.nodes[n.to_u64()]
+    if !rule.kinds.contains(node.kind) { return .None }
+    match rule.tag {
+        .Kind => .Some(n),
+        .Pattern => if rs.patterns[rule.data.to_u64()].matches(t, n, mut e) { .Some(n) } else { .None },
+        .Regex => if rs.regexes[rule.data.to_u64()].is_match_bytes_at(t.text(n), 0) { .Some(n) } else { .None },
+        .Range => if in_range(rule.range, t, node) { .Some(n) } else { .None },
+        .NthChild => rs.match_nth(r, t, n, mut e),
+        .All => {
+            let m = e.mark()
+            for k in rule.kids {
+                if rs.matches(k, t, n, mut e).is_none() { e.rollback(m); return .None }
+            }
+            .Some(n)
+        }
+        .Any => {
+            for k in rule.kids { if rs.matches(k, t, n, mut e).is_some() { return .Some(n) } }
+            .None
+        }
+        .Not => {
+            let m = e.mark()
+            let hit = rs.matches(rule.kids[0], t, n, mut e).is_some()
+            e.rollback(m)
+            if hit { .None } else { .Some(n) }
+        }
+        .Inside | .Has | .Precedes | .Follows => {
+            let hit = match rule.tag {
+                .Inside => rs.match_inside(r, t, n, mut e),
+                .Has => rs.match_has(r, t, n, mut e),
+                .Precedes => rs.match_precedes(r, t, n, mut e),
+                _ => rs.match_follows(r, t, n, mut e),
+            }
+            if hit is .Some(at) { e.labels.push(at) }
+            hit
+        }
+        .Matches => rs.match_util(r, t, n, mut e),
+        .Call => rs.match_call(r, t, n, mut e),
+        .Param => rs.match_param(r, t, n, mut e),
+    }
+}
+
+/// Whether `r` matches on its own, without seeing or adding captures.
+priv fn RuleSet.stops(rs: RuleSet, r: u32, t: Tree, n: u32, mut e: Env) -> bool {
+    let m = e.mark()
+    let outer = e.scope
+    e.scopes += 1
+    e.scope = e.scopes
+    let hit = rs.matches(r, t, n, mut e).is_some()
+    e.scope = outer
+    e.rollback(m)
+    hit
+}
+
+priv fn in_range(r: Vec<u64>, t: Tree, n: Node) -> bool {
+    let c = Cursor.new()
+    c.seek(t.src, n.start.to_u64())
+    if c.line != r[0] || (r[1] != std.u64.MAX && c.column(t.src) != r[1]) { return false }
+    c.seek(t.src, n.end.to_u64())
+    c.line == r[2] && (r[3] == std.u64.MAX || c.column(t.src) == r[3])
+}
+
+priv fn RuleSet.match_nth(rs: RuleSet, r: u32, t: Tree, n: u32, mut e: Env) -> Option<u32> {
+    let rule = rs.nodes[r.to_u64()]
+    let parent = t.nodes[n.to_u64()].parent
+    if parent == NO_NODE { return .None }
+    let end = t.nodes[parent.to_u64()].next
+    let before: i64 = 0
+    let total: i64 = 0
+    let found = false
+    let c = parent + 1
+    while c < end {
+        let hit = (t.nodes[c.to_u64()].flags & NAMED) != 0
+        if hit && rule.kids.len() > 0 {
+            let m = e.mark()
+            hit = rs.matches(rule.kids[0], t, c, mut e) == .Some(c)
+            e.rollback(m)
+        }
+        if hit {
+            if c == n { found = true; before = total }
+            total += 1
+        }
+        c = t.nodes[c.to_u64()].next
+    }
+    if !found { return .None }
+    let index = if rule.reverse { total - before } else { before + 1 }
+    let d = index - rule.offset
+    let ok = if rule.step == 0 { d == 0 } else { d / rule.step >= 0 && d % rule.step == 0 }
+    if !ok { return .None }
+    if rule.kids.len() > 0 { let _ = rs.matches(rule.kids[0], t, n, mut e) }
+    .Some(n)
+}
+
+priv fn RuleSet.match_inside(rs: RuleSet, r: u32, t: Tree, n: u32, mut e: Env) -> Option<u32> {
+    let rule = rs.nodes[r.to_u64()]
+    let child = n
+    let up = t.nodes[n.to_u64()].parent
+    while up != NO_NODE {
+        if rule.field == 0 || t.nodes[child.to_u64()].field == rule.field {
+            if rs.matches(rule.kids[0], t, up, mut e) is .Some(at) { return .Some(at) }
+        }
+        if rule.stop == .Neighbor { break }
+        if rule.stop == .Rule && rs.stops(rule.stop_rule, t, up, mut e) { break }
+        child = up
+        up = t.nodes[up.to_u64()].parent
+    }
+    .None
+}
+
+/// First match of rule `k` in preorder within `[from, end)`.
+priv fn RuleSet.first_in(rs: RuleSet, k: u32, t: Tree, from: u32, end: u32, mut e: Env) -> Option<u32> {
+    for i in from..end { if rs.matches(k, t, i, mut e) is .Some(at) { return .Some(at) } }
+    .None
+}
+
+priv fn RuleSet.match_has(rs: RuleSet, r: u32, t: Tree, n: u32, mut e: Env) -> Option<u32> {
+    let rule = rs.nodes[r.to_u64()]
+    let k = rule.kids[0]
+    let end = t.nodes[n.to_u64()].next
+    if rule.stop == .End && rule.field == 0 { return rs.first_in(k, t, n + 1, end, mut e) }
+    let c = n + 1
+    while c < end {
+        let node = t.nodes[c.to_u64()]
+        if rule.field == 0 || node.field == rule.field {
+            if rule.stop == .End {
+                if rs.first_in(k, t, c, node.next, mut e) is .Some(at) { return .Some(at) }
+            } else {
+                if rs.matches(k, t, c, mut e) is .Some(at) { return .Some(at) }
+                if rule.stop == .Rule && !rs.stops(rule.stop_rule, t, c, mut e) {
+                    if rule.field == 0 {
+                        if rs.match_has(r, t, c, mut e) is .Some(at) { return .Some(at) }
+                    } else {
+                        // With a field, ast-grep looks one level below it and no further.
+                        let g = c + 1
+                        while g < node.next {
+                            if rs.matches(k, t, g, mut e) is .Some(at) { return .Some(at) }
+                            g = t.nodes[g.to_u64()].next
+                        }
+                    }
+                }
+            }
+        }
+        c = node.next
+    }
+    .None
+}
+
+priv fn RuleSet.match_precedes(rs: RuleSet, r: u32, t: Tree, n: u32, mut e: Env) -> Option<u32> {
+    let rule = rs.nodes[r.to_u64()]
+    let parent = t.nodes[n.to_u64()].parent
+    if parent == NO_NODE { return .None }
+    let end = t.nodes[parent.to_u64()].next
+    let c = t.nodes[n.to_u64()].next
+    while c < end {
+        if rs.matches(rule.kids[0], t, c, mut e) is .Some(at) { return .Some(at) }
+        if rule.stop == .Neighbor { break }
+        if rule.stop == .Rule && rs.stops(rule.stop_rule, t, c, mut e) { break }
+        c = t.nodes[c.to_u64()].next
+    }
+    .None
+}
+
+priv fn RuleSet.match_follows(rs: RuleSet, r: u32, t: Tree, n: u32, mut e: Env) -> Option<u32> {
+    let rule = rs.nodes[r.to_u64()]
+    let parent = t.nodes[n.to_u64()].parent
+    if parent == NO_NODE { return .None }
+    // Siblings are only linked forwards, so collect them and walk back.
+    let prev: Vec<u32> = []
+    let c = parent + 1
+    while c < n { prev.push(c); c = t.nodes[c.to_u64()].next }
+    while prev.len() > 0 {
+        let p = prev.pop() ?? break
+        if rs.matches(rule.kids[0], t, p, mut e) is .Some(at) { return .Some(at) }
+        if rule.stop == .Neighbor { break }
+        if rule.stop == .Rule && rs.stops(rule.stop_rule, t, p, mut e) { break }
+    }
+    .None
+}
+
+priv fn RuleSet.match_util(rs: RuleSet, r: u32, t: Tree, n: u32, mut e: Env) -> Option<u32> {
+    let u = rs.find_util(rs.nodes[r.to_u64()].data) ?? return .None
+    let util = rs.utils[u.to_u64()]
+    if !util.global { return rs.matches(util.root, t, n, mut e) }
+    // Global utilities keep their captures to themselves.
+    let m = e.mark()
+    let outer = e.scope
+    e.scopes += 1
+    e.scope = e.scopes
+    let hit = rs.core_matches(util.core, t, n, mut e)
+    e.scope = outer
+    e.rollback(m)
+    hit
+}
+
+priv fn RuleSet.match_call(rs: RuleSet, r: u32, t: Tree, n: u32, mut e: Env) -> Option<u32> {
+    let call = rs.nodes[r.to_u64()]
+    let u = rs.find_util(call.data) ?? return .None
+    let m = e.mark()
+    let outer = e.scope
+    let caller = e.frame
+    let args = e.scopes + 1
+    e.scopes += 2
+    e.scope = args + 1
+    e.frames.push(Frame { call: r, caller: caller, args_scope: args })
+    e.frame = e.frames.len().to_u32()
+    let hit = rs.core_matches(rs.utils[u.to_u64()].core, t, n, mut e)
+    let _ = try e.frames.pop()
+    e.frame = caller
+    e.scope = outer
+    if hit.is_none() { e.rollback(m); return .None }
+    while e.labels.len() > m.labels { let _ = e.labels.pop() ?? break }
+    // The call matched, so what its arguments captured becomes visible to the caller.
+    for i in m.bound..e.bound.len() {
+        let b = e.bound[i]
+        if b.scope == args && !bind(mut e, t, b.name, b.first, b.count, b.multi) { e.rollback(m); return .None }
+    }
+    hit
+}
+
+priv fn RuleSet.match_param(rs: RuleSet, r: u32, t: Tree, n: u32, mut e: Env) -> Option<u32> {
+    if e.frame == 0 { return .None }
+    let here = e.frame
+    let scope = e.scope
+    let f = e.frames[here.to_u64() - 1]
+    let call = rs.nodes[f.call.to_u64()]
+    let name = rs.nodes[r.to_u64()].data
+    for i in 0..call.params.len() {
+        if call.params[i] != name { continue }
+        let labels = e.labels.len()
+        e.frame = f.caller
+        e.scope = f.args_scope
+        let hit = rs.matches(call.kids[i], t, n, mut e)
+        e.frame = here
+        e.scope = scope
+        while e.labels.len() > labels { let _ = e.labels.pop() ?? break }
+        return hit
+    }
+    .None
+}
+
+/// Match a rule with its constraints. On failure `e` is unchanged.
+pub fn RuleSet.core_matches(rs: RuleSet, core: u32, t: Tree, n: u32, mut e: Env) -> Option<u32> {
+    let c = rs.cores[core.to_u64()]
+    if !c.kinds.contains(t.nodes[n.to_u64()].kind) { return .None }
+    let m = e.mark()
+    let hit = rs.matches(c.root, t, n, mut e)
+    if hit.is_none() { return .None }
+    for k in c.constraints {
+        let .Some(b) = e.lookup(k.0, false) else { continue }
+        if rs.matches(k.1, t, b.first, mut e).is_none() { e.rollback(m); return .None }
+    }
+    hit
+}

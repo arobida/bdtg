@@ -1,0 +1,570 @@
+namespace bdtg
+
+/// How strictly a pattern matches. Same names and meaning as ast-grep.
+@derive(Copy, Eq)
+pub enum Strictness { Cst, Smart, Ast, Relaxed, Signature, Template }
+
+pub fn Strictness.parse(s: str) -> Option<Strictness> {
+    match s {
+        "cst" => .Some(.Cst),
+        "smart" => .Some(.Smart),
+        "ast" => .Some(.Ast),
+        "relaxed" => .Some(.Relaxed),
+        "signature" => .Some(.Signature),
+        "template" => .Some(.Template),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum GoalTag {
+    Terminal
+    Internal
+    /// `$A`, or `$$A` when `named` is false.
+    Capture
+    /// `$_`, or `$$_` when `named` is false.
+    Dropped
+    /// `$$$`
+    Multiple
+    /// `$$$A`
+    MultiCapture
+}
+
+/// One pattern node, stored in preorder like `Node`: children start at `i + 1`, step with `next`.
+@derive(Copy)
+pub struct Goal {
+    pub tag: GoalTag
+    pub named: bool
+    pub kind: u16
+    pub next: u32
+    /// Capture tags: the variable's id in `Names`.
+    pub name: u32
+    /// Terminals: the text is `text[text_start..text_end]` of the pattern.
+    pub text_start: u32
+    pub text_end: u32
+}
+
+pub struct Pattern {
+    pub goals: Vec<Goal>
+    pub text: Vec<u8>
+    pub strictness: Strictness
+    /// Set for contextual patterns (`selector`): only this kind can match.
+    pub root_kind: Option<u16>
+}
+
+/// Interned metavariable names. One table is shared by a rule, its constraints and its fix.
+pub struct Names { pub list: Vec<str> }
+
+pub fn Names.intern(mut n: Names, name: str) -> u32 {
+    for i in 0..n.list.len() {
+        if n.list[i] == name { return i.to_u32() }
+    }
+    n.list.push(name.clone())
+    (n.list.len() - 1).to_u32()
+}
+
+/// A captured variable: `count` consecutive siblings from node `first`. Single captures have count 1.
+@derive(Copy)
+pub struct Binding {
+    pub name: u32
+    pub first: u32
+    pub count: u32
+    pub multi: bool
+    /// Which variable namespace this belongs to; 0 is the rule's own. See `Env.scope`.
+    pub scope: u32
+}
+
+/// A variable computed by `transform`.
+pub struct Transformed { pub name: u32, pub text: Vec<u8> }
+
+/// Captures for one match attempt. Bindings are append-only and the latest one wins, so undoing a
+/// failed attempt is truncating both lists to an earlier `Mark`.
+pub struct Env {
+    pub bound: Vec<Binding>
+    /// Nodes matched by relational rules, reported as secondary labels.
+    pub labels: Vec<u32>
+    /// Results of `transform`, filled in after a rule matched. Not covered by `Mark`.
+    pub transformed: Vec<Transformed>
+    /// When set, only `end` is computed: captures always succeed and bind nothing.
+    pub end_only: bool
+    pub end: u32
+    /// Namespace for new bindings and lookups. Utility rules run in a namespace of their own.
+    pub scope: u32
+    pub scopes: u32
+    /// Active calls to parameterized utilities; `frame` is the innermost one plus 1, 0 for none.
+    pub frames: Vec<Frame>
+    pub frame: u32
+}
+
+/// One call to a parameterized utility. Its arguments were written by the caller, so they run in the
+/// caller's frame, and bind into `args_scope` until the call succeeds.
+@derive(Copy)
+pub struct Frame { pub call: u32, pub caller: u32, pub args_scope: u32 }
+
+@derive(Copy)
+pub struct Mark { pub bound: u64, pub labels: u64, pub end: u32 }
+
+pub fn Env.new() -> Env { Env { bound: [], labels: [], transformed: [], end_only: false, end: 0, scope: 0, scopes: 0, frames: [], frame: 0 } }
+
+@inline
+pub fn Env.mark(e: Env) -> Mark { Mark { bound: e.bound.len(), labels: e.labels.len(), end: e.end } }
+
+@inline
+pub fn Env.rollback(mut e: Env, m: Mark) {
+    while e.bound.len() > m.bound { let _ = e.bound.pop() ?? break }
+    while e.labels.len() > m.labels { let _ = e.labels.pop() ?? break }
+    e.end = m.end
+}
+
+pub fn Env.lookup(e: Env, name: u32, multi: bool) -> Option<Binding> {
+    let i = e.bound.len()
+    while i > 0 {
+        i -= 1
+        let b = e.bound[i]
+        if b.name == name && b.multi == multi && b.scope == e.scope { return .Some(b) }
+    }
+    .None
+}
+
+/// Result of matching one goal against one candidate.
+@derive(Copy, Eq)
+priv enum Outcome { Both, SkipBoth, SkipGoal, SkipCandidate, NoMatch }
+
+@inline
+pub fn Tree.text(t: Tree, i: u32) -> [u8] {
+    let n = t.nodes[i.to_u64()]
+    t.src[n.start.to_u64()..n.end.to_u64()]
+}
+
+@inline
+priv fn is_named(n: Node) -> bool { (n.flags & NAMED) != 0 }
+
+@inline
+priv fn is_extra(n: Node) -> bool { (n.flags & EXTRA) != 0 }
+
+pub fn Tree.has_named_child(t: Tree, i: u32) -> bool {
+    let end = t.nodes[i.to_u64()].next
+    let c = i + 1
+    while c < end {
+        let n = t.nodes[c.to_u64()]
+        if is_named(n) { return true }
+        c = n.next
+    }
+    false
+}
+
+/// Whether two nodes are the same code, ignoring layout. Leaves compare by text.
+pub fn same_code(t: Tree, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    if !t.has_named_child(a) || !t.has_named_child(b) { return t.text(a).eq(t.text(b)) }
+    let x = t.nodes[a.to_u64()]
+    let y = t.nodes[b.to_u64()]
+    if x.kind != y.kind || x.children != y.children { return false }
+    let i = a + 1
+    let j = b + 1
+    while i < x.next {
+        if !same_code(t, i, j) { return false }
+        i = t.nodes[i.to_u64()].next
+        j = t.nodes[j.to_u64()].next
+    }
+    true
+}
+
+/// Named nodes of two sibling runs must be pairwise the same code.
+priv fn same_run(t: Tree, a: Binding, first: u32, count: u32) -> bool {
+    let i = a.first
+    let left = a.count
+    let j = first
+    let right = count
+    loop {
+        while left > 0 && !is_named(t.nodes[i.to_u64()]) { i = t.nodes[i.to_u64()].next; left -= 1 }
+        while right > 0 && !is_named(t.nodes[j.to_u64()]) { j = t.nodes[j.to_u64()].next; right -= 1 }
+        if left == 0 || right == 0 { return left == right }
+        if !same_code(t, i, j) { return false }
+        i = t.nodes[i.to_u64()].next
+        j = t.nodes[j.to_u64()].next
+        left -= 1
+        right -= 1
+    }
+}
+
+pub fn bind(mut e: Env, t: Tree, name: u32, first: u32, count: u32, multi: bool) -> bool {
+    if e.lookup(name, multi) is .Some(old) {
+        let same = if multi { same_run(t, old, first, count) } else { same_code(t, old.first, first) }
+        if !same { return false }
+    }
+    e.bound.push(Binding { name: name, first: first, count: count, multi: multi, scope: e.scope })
+    true
+}
+
+/// Bind an ellipsis to `count` siblings from `first`, dropping the last `skipped`: those matched
+/// anonymous goals that follow the ellipsis. `last` is the final sibling before dropping.
+priv fn bind_run(mut e: Env, t: Tree, g: Goal, first: u32, count: u32, last: u32, skipped: u32) -> bool {
+    if e.end_only {
+        if count == 0 { return false }
+        e.end = t.nodes[last.to_u64()].end
+        return true
+    }
+    if g.tag != .MultiCapture { return true }
+    let kept = if count > skipped { count - skipped } else { 0 }
+    bind(mut e, t, g.name, first, kept, true)
+}
+
+priv fn bind_one(mut e: Env, t: Tree, g: Goal, c: u32) -> bool {
+    let n = t.nodes[c.to_u64()]
+    if e.end_only {
+        e.end = n.end
+        return true
+    }
+    match g.tag {
+        .Capture => (!g.named || is_named(n)) && bind(mut e, t, g.name, c, 1, false),
+        .Dropped => !g.named || is_named(n),
+        .MultiCapture => bind(mut e, t, g.name, c, 1, true),
+        _ => true,
+    }
+}
+
+priv fn skips_extra(s: Strictness) -> bool { !(s is .Cst | .Ast) }
+
+priv fn match_terminal(p: Pattern, g: Goal, t: Tree, c: u32) -> Outcome {
+    let n = t.nodes[c.to_u64()]
+    let same_kind = g.kind == n.kind || g.kind == 65535
+    // Unnamed tokens compare by kind only: tree-sitter-typescript reports wrong spans for some.
+    if same_kind && (!g.named || p.text[g.text_start.to_u64()..g.text_end.to_u64()].eq(t.text(c))) { return .Both }
+    let s = p.strictness
+    if is_extra(n) && skips_extra(s) { return .SkipCandidate }
+    let skip_goal = false
+    match s {
+        .Cst => { return .NoMatch }
+        .Smart => {}
+        .Ast | .Relaxed => { skip_goal = !g.named }
+        .Signature => {
+            if same_kind { return .Both }
+            skip_goal = !g.named
+        }
+        .Template => {
+            if p.text[g.text_start.to_u64()..g.text_end.to_u64()].eq(t.text(c)) { return .Both }
+        }
+    }
+    if is_named(n) { if skip_goal { .SkipGoal } else { .NoMatch } } else if skip_goal { .SkipBoth } else { .SkipCandidate }
+}
+
+priv fn match_goal(p: Pattern, gi: u32, t: Tree, c: u32, mut e: Env) -> Outcome {
+    let g = p.goals[gi.to_u64()]
+    match g.tag {
+        .Terminal => {
+            let r = match_terminal(p, g, t, c)
+            if e.end_only && r == .Both { e.end = t.nodes[c.to_u64()].end }
+            r
+        }
+        .Internal => {
+            let n = t.nodes[c.to_u64()]
+            if g.kind != n.kind && g.kind != 65535 && p.strictness != .Template { return .NoMatch }
+            if match_children(p, gi + 1, g.next, t, c + 1, n.next, mut e) { .Both } else { .NoMatch }
+        }
+        _ => {
+            if is_extra(t.nodes[c.to_u64()]) && skips_extra(p.strictness) { return .SkipCandidate }
+            if bind_one(mut e, t, g, c) { .Both } else { .NoMatch }
+        }
+    }
+}
+
+@inline
+priv fn is_ellipsis(g: Goal) -> bool { g.tag is .Multiple | .MultiCapture }
+
+/// Whether the goals left over once candidates run out may all go unmatched.
+priv fn rest_is_optional(p: Pattern, from: u32, end: u32) -> bool {
+    let i = from
+    while i < end {
+        let g = p.goals[i.to_u64()]
+        let skipped = match p.strictness {
+            .Cst => false,
+            .Smart | .Template => is_ellipsis(g),
+            _ => is_ellipsis(g) || (!g.named && g.tag != .Internal),
+        }
+        if !skipped { return false }
+        i = g.next
+    }
+    true
+}
+
+priv fn trailing_ok(p: Pattern, t: Tree, from: u32, end: u32) -> bool {
+    if p.strictness == .Smart { return true }
+    let c = from
+    while c < end {
+        let n = t.nodes[c.to_u64()]
+        let ok = match p.strictness {
+            .Cst => false,
+            .Smart => true,
+            .Ast => !is_named(n),
+            .Relaxed | .Signature => !is_named(n) || is_extra(n),
+            .Template => is_extra(n),
+        }
+        if !ok { return false }
+        c = n.next
+    }
+    true
+}
+
+/// Bind the final ellipsis `g` to its `count` siblings so far plus everything from `c` to `end`.
+priv fn bind_rest(mut e: Env, t: Tree, g: Goal, first: u32, c: u32, end: u32, skipped: u32) -> bool {
+    let count: u32 = 0
+    let last = first
+    let i = c
+    while i < end {
+        last = i
+        count += 1
+        i = t.nodes[i.to_u64()].next
+    }
+    bind_run(mut e, t, g, first, count, last, skipped)
+}
+
+/// Match goals `[g, gend)` against sibling candidates `[c, cend)`.
+priv fn match_children(p: Pattern, g0: u32, gend: u32, t: Tree, c0: u32, cend: u32, mut e: Env) -> bool {
+    let g = g0
+    let c = c0
+    if c >= cend { return false }
+    loop {
+        // An internal node can have no children at all (ast-grep#1688).
+        if g >= gend { return true }
+        let goal = p.goals[g.to_u64()]
+        if is_ellipsis(goal) {
+            let first = c
+            g = goal.next
+            let skipped: u32 = 0
+            while g < gend && p.goals[g.to_u64()].tag == .Terminal && !p.goals[g.to_u64()].named {
+                g = p.goals[g.to_u64()].next
+                skipped += 1
+            }
+            if g >= gend { return bind_rest(mut e, t, goal, first, c, cend, skipped) }
+            if is_ellipsis(p.goals[g.to_u64()]) {
+                c = t.nodes[c.to_u64()].next
+                if c >= cend { return false }
+                if !bind_run(mut e, t, goal, first, 1, first, skipped) { return false }
+                continue
+            }
+            let count: u32 = 0
+            let last = first
+            loop {
+                // Probe the goal after the ellipsis, then undo: its captures are made for real below.
+                let m = e.mark()
+                let hit = match_goal(p, g, t, c, mut e) == .Both
+                e.rollback(m)
+                if hit { break }
+                last = c
+                count += 1
+                c = t.nodes[c.to_u64()].next
+                if c >= cend { return false }
+            }
+            if !bind_run(mut e, t, goal, first, count, last, skipped) { return false }
+        }
+        loop {
+            if c >= cend {
+                if !rest_is_optional(p, g, gend) { return false }
+                g = gend
+                break
+            }
+            match match_goal(p, g, t, c, mut e) {
+                .Both => { break }
+                .SkipGoal => {
+                    g = p.goals[g.to_u64()].next
+                    if g >= gend { break }
+                }
+                .SkipBoth => {
+                    c = t.nodes[c.to_u64()].next
+                    g = p.goals[g.to_u64()].next
+                    if g >= gend { break }
+                }
+                .SkipCandidate => { c = t.nodes[c.to_u64()].next }
+                .NoMatch => { return false }
+            }
+        }
+        if g < gend {
+            g = p.goals[g.to_u64()].next
+            if c < cend { c = t.nodes[c.to_u64()].next }
+        }
+        if g >= gend { return trailing_ok(p, t, c, cend) }
+        if c >= cend { return false }
+    }
+}
+
+priv fn match_root(p: Pattern, t: Tree, c: u32, mut e: Env) -> bool {
+    let g = p.goals[0]
+    // A root metavariable is the candidate itself, so under `smart` it may bind a comment.
+    if p.strictness == .Smart && !(g.tag is .Terminal | .Internal) { return bind_one(mut e, t, g, c) }
+    match_goal(p, 0, t, c, mut e) == .Both
+}
+
+/// Match `p` at node `c`, adding captures to `e`. On failure `e` is unchanged.
+pub fn Pattern.matches(p: Pattern, t: Tree, c: u32, mut e: Env) -> bool {
+    if p.root_kind is .Some(k) && t.nodes[c.to_u64()].kind != k { return false }
+    let m = e.mark()
+    let ok = match_root(p, t, c, mut e)
+    if !ok { e.rollback(m) }
+    ok
+}
+
+/// End offset of the text `p` consumed at `c`, which can stop short of the node's own end.
+pub fn Pattern.match_end(p: Pattern, t: Tree, c: u32) -> Option<u32> {
+    let e = Env { bound: [], labels: [], transformed: [], end_only: true, end: 0, scope: 0, scopes: 0, frames: [], frame: 0 }
+    if match_root(p, t, c, mut e) { .Some(e.end) } else { .None }
+}
+
+/// The only kind `p` can match, or `.None` when any kind is possible.
+pub fn Pattern.kind(p: Pattern) -> Option<u16> {
+    if p.strictness == .Template { return .None }
+    let g = p.goals[0]
+    match g.tag {
+        .Terminal => .Some(g.kind),
+        .Internal => if g.kind == 65535 { .None } else { .Some(g.kind) },
+        _ => p.root_kind,
+    }
+}
+
+/// Longest literal the pattern contains. ast-grep reports nothing in files without it.
+pub fn Pattern.literal(p: Pattern) -> [u8] {
+    let best = Goal { tag: .Terminal, named: false, kind: 0, next: 0, name: 0, text_start: 0, text_end: 0 }
+    for g in p.goals {
+        // `>=`-compatible with ast-grep: the first of equally long literals wins.
+        if g.tag == .Terminal && g.text_end - g.text_start > best.text_end - best.text_start { best = g }
+    }
+    p.text[best.text_start.to_u64()..best.text_end.to_u64()]
+}
+
+pub enum PatternError {
+    /// tree-sitter returned no tree.
+    Parse(str)
+    NoContent(str)
+    MultipleNode(str)
+    RootMultiMetaVar(str)
+    InvalidKind(str)
+    NoSelectorInContext { context: str, selector: str }
+}
+
+pub fn PatternError.message(e: PatternError) -> str {
+    match e {
+        .Parse(s) => "Fails to parse the pattern query: `$s`",
+        .NoContent(s) => "No AST root is detected. Please check the pattern source `$s`.",
+        .MultipleNode(s) => "Multiple AST nodes are detected. Please check the pattern source `$s`.",
+        .RootMultiMetaVar(s) => "Standalone multi meta variable `$s` is invalid. Use `$$VAR` or wrap `$$$$$$VAR` in a larger pattern.",
+        .InvalidKind(s) => "Kind `$s` is invalid.",
+        .NoSelectorInContext { context, selector } => "Fails to create Contextual pattern: selector `$selector` matches no node in the context `$context`.",
+    }
+}
+
+/// Replace `$` with the language's expando wherever it starts a metavariable.
+pub fn expand_sigils(src: str, expando: str) -> str {
+    if expando == "$$" { return src.clone() }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 8)
+    let bytes = std.bytes.of_str(src)
+    let dollars: u64 = 0
+    for i in 0..=bytes.len() {
+        let c: u8 = if i < bytes.len() { bytes[i] } else { 0 }
+        if c == '$' && i < bytes.len() { dollars += 1; continue }
+        let sigil = dollars == 3 || (i < bytes.len() && ((c >= 'A' && c <= 'Z') || c == '_'))
+        for _k in 0..dollars { if sigil { out.push_str(expando) } else { out.push_byte('$') } }
+        dollars = 0
+        if i < bytes.len() { out.push_byte(c) }
+    }
+    out.to_str() ?? src.clone()
+}
+
+@derive(Copy)
+pub struct Var { pub tag: GoalTag, pub named: bool, pub name_at: u64 }
+
+/// Read `text` as a metavariable written with `sigil`. The name starts at `name_at`.
+pub fn read_var(text: [u8], sigil: [u8]) -> Option<Var> {
+    let w = sigil.len()
+    let n: u64 = 0
+    while n < 3 && (n + 1) * w <= text.len() && text[n * w..(n + 1) * w].eq(sigil) { n += 1 }
+    if n == 0 { return .None }
+    let at = n * w
+    if at == text.len() { return if n == 3 { .Some(Var { tag: .Multiple, named: true, name_at: at }) } else { .None } }
+    for i in at..text.len() {
+        let c = text[i]
+        if !((c >= 'A' && c <= 'Z') || c == '_' || (i > at && c >= '0' && c <= '9')) { return .None }
+    }
+    let dropped = text[at] == '_'
+    let tag: GoalTag = if n == 3 { if dropped { .Multiple } else { .MultiCapture } } else if dropped { .Dropped } else { .Capture }
+    .Some(Var { tag: tag, named: n != 2, name_at: at })
+}
+
+priv fn add_goal(mut p: Pattern, t: Tree, i: u32, sigil: [u8], mut names: Names) {
+    let n = t.nodes[i.to_u64()]
+    let text = t.text(i)
+    let at = p.goals.len()
+    let g = Goal { tag: .Terminal, named: is_named(n), kind: n.kind, next: 0, name: 0, text_start: 0, text_end: 0 }
+    if read_var(text, sigil) is .Some(v) {
+        g.tag = v.tag
+        g.named = v.named
+        if v.tag is .Capture | .MultiCapture { g.name = names.intern(std.text.from_utf8_slice(text[v.name_at..text.len()]) ?? "") }
+        p.goals.push(g)
+    } else if n.children == 0 {
+        g.text_start = p.text.len().to_u32()
+        for k in 0..text.len() { p.text.push(text[k]) }
+        g.text_end = p.text.len().to_u32()
+        p.goals.push(g)
+    } else {
+        g.tag = .Internal
+        p.goals.push(g)
+        let c = i + 1
+        while c < n.next {
+            let k = t.nodes[c.to_u64()]
+            if (k.flags & MISSING) == 0 { add_goal(mut p, t, c, sigil, mut names) }
+            c = k.next
+        }
+    }
+    p.goals[at].next = p.goals.len().to_u32()
+}
+
+/// A lone child, or one followed by the empty node some grammars add (Go's `$A = 0`).
+priv fn is_single(t: Tree, i: u32) -> bool needs { TreeSitter } {
+    let n = t.nodes[i.to_u64()]
+    if n.children == 1 { return true }
+    if n.children != 2 { return false }
+    let second = t.nodes[t.nodes[i.to_u64() + 1].next.to_u64()]
+    if (second.flags & MISSING) != 0 { return true }
+    let buf = Vec.filled<u8>(1, 0)
+    TreeSitter.kind_name(t.lang, second.kind.to_u32(), mut buf) == 0
+}
+
+/// Compile `src` for language `lang`. `selector` picks the sub-node to match, by kind.
+pub fn Pattern.compile(lang: u32, expando: str, src: str, selector: Option<str>, strictness: Strictness, mut names: Names) -> Pattern needs { TreeSitter } fails { PatternError } {
+    let code = expand_sigils(src, expando)
+    let t = parse(lang, std.bytes.of_str(code), [])
+    if t.nodes.is_empty() { fail .Parse(code) }
+    let root: u32 = 0
+    let p = Pattern { goals: [], text: [], strictness: strictness, root_kind: .None }
+    if selector is .Some(sel) {
+        let kind = kind_of(lang, sel)
+        if kind == 0 { fail .InvalidKind(sel.clone()) }
+        while root.to_u64() < t.nodes.len() && t.nodes[root.to_u64()].kind.to_u32() != kind { root += 1 }
+        if root.to_u64() == t.nodes.len() { fail .NoSelectorInContext { context: code, selector: sel.clone() } }
+        p.root_kind = .Some(kind.to_u16())
+    } else {
+        if t.nodes[0].children == 0 { fail .NoContent(code) }
+        if !is_single(t, 0) { fail .MultipleNode(code) }
+        while is_single(t, root) { root += 1 }
+    }
+    add_goal(mut p, t, root, std.bytes.of_str(expando), mut names)
+    if is_ellipsis(p.goals[0]) { fail .RootMultiMetaVar(code) }
+    p
+}
+
+/// Kind id for a node kind name, or 0. `ERROR` is 65535.
+pub fn kind_of(lang: u32, name: str) -> u32 needs { TreeSitter } {
+    if name == "ERROR" { return 65535 }
+    TreeSitter.kind_id(lang, std.bytes.of_str(name), true)
+}
+
+/// Preorder scan for matches of `p`; `f` gets the node index and its captures.
+pub fn Pattern.each(p: Pattern, t: Tree, f: |u32, Env| -> ()) {
+    let e = Env.new()
+    let start = Mark { bound: 0, labels: 0, end: 0 }
+    let kind = p.kind()
+    for i in 0..t.nodes.len() {
+        if kind is .Some(k) && t.nodes[i].kind != k { continue }
+        if p.matches(t, i.to_u32(), mut e) { f(i.to_u32(), e) }
+        e.rollback(start)
+    }
+}

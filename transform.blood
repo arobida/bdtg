@@ -1,0 +1,353 @@
+namespace bdtg
+
+@derive(Copy, Eq)
+pub enum Case { Lower, Upper, Capitalize, Camel, Snake, Kebab, Pascal }
+
+/// Where `convert` splits words. `chars` are delimiters; `case_change` also splits `fooBar`.
+pub struct Separators { pub chars: Vec<u32>, pub case_change: bool }
+
+pub enum Operation {
+    Substring { start: Option<i64>, end: Option<i64> }
+    Replace { regex: u32, by: str }
+    Convert { case: Case, by: Separators }
+    Rewrite { rewriters: Vec<str>, join: Option<str> }
+}
+
+/// Computes variable `name` from capture or transformed variable `source`.
+pub struct Trans { pub name: u32, pub source: u32, pub multi: bool, pub op: Operation }
+
+/// A compiled fix. The expansions are relational rules that widen the replaced range.
+pub struct Fix { pub title: Option<str>, pub template: Template, pub start: Option<u32>, pub end: Option<u32> }
+
+pub struct Rewriter { pub id: str, pub core: u32, pub transforms: Vec<Trans>, pub fix: Fix }
+
+// ---- Case conversion ----------------------------------------------------------------------------
+
+priv fn upper1(c: std.text.Char) -> bool { let s = ""; s.push_char(c); std.text.lower(s) != s }
+priv fn lower1(c: std.text.Char) -> bool { let s = ""; s.push_char(c); std.text.upper(s) != s && std.text.lower(s) == s }
+
+/// Split into words. Runs of capitals stay together: `XMLHttp` is `XML`, `Http`.
+pub fn split_words(s: str, by: Separators) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let last = std.text.Char(0u32)
+    // 0 lowercase, 1 one capital, 2 several capitals
+    let state: u8 = 0
+    for c in s.chars() {
+        if by.chars.contains(c) {
+            if !word.is_empty() { out.push(word); word = "" }
+            state = 0
+            continue
+        }
+        if by.case_change {
+            if state == 0 && upper1(c) {
+                if !word.is_empty() { out.push(word) }
+                word = ""
+                state = 1
+            } else if state == 2 && lower1(c) && upper1(last) {
+                let cut = word.len() - char_width(last)
+                if cut > 0 { out.push(word[0..cut].clone()) }
+                word = word[cut..word.len()].clone()
+                state = 0
+            } else if lower1(c) { state = 0 } else if state == 0 { state = 1 } else { state = 2 }
+        }
+        word.push_char(c)
+        last = c
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+pub fn char_width(c: std.text.Char) -> u64 { if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 } }
+
+priv fn capitalize(s: str) -> str {
+    let out = ""
+    let first = true
+    for c in s.chars() {
+        if first { let h = ""; h.push_char(c); out.push(std.text.upper(h)); first = false } else { out.push_char(c) }
+    }
+    out
+}
+
+pub fn convert_case(s: str, case: Case, by: Separators) -> str {
+    match case {
+        .Lower => { return std.text.lower(s) }
+        .Upper => { return std.text.upper(s) }
+        .Capitalize => { return capitalize(s) }
+        _ => {}
+    }
+    let out = ""
+    let words = split_words(s, by)
+    for i in 0..words.len() {
+        match case {
+            .Pascal => { out.push(capitalize(words[i])) }
+            .Camel => { out.push(if i == 0 { std.text.lower(words[i]) } else { capitalize(words[i]) }) }
+            _ => {
+                if i > 0 { out.push(if case == .Snake { "_" } else { "-" }) }
+                out.push(std.text.lower(words[i]))
+            }
+        }
+    }
+    out
+}
+
+/// Negative indexes count from the end.
+priv fn clamp_index(v: i64, len: i64) -> i64 { if v >= len { len } else if v >= 0 { v } else if len + v < 0 { 0 } else { len + v } }
+
+priv fn substring(s: str, start: Option<i64>, end: Option<i64>) -> str {
+    let len: i64 = 0
+    for _c in s.chars() { len += 1 }
+    let from = clamp_index(start ?? 0, len)
+    let to = clamp_index(end ?? len, len)
+    let out = ""
+    let i: i64 = 0
+    for c in s.chars() { if i >= from && i < to { out.push_char(c) }; i += 1 }
+    out
+}
+
+// ---- Compiling ----------------------------------------------------------------------------------
+
+priv fn parse_case(s: str) -> Case fails { RuleError } {
+    match s {
+        "lowerCase" => .Lower, "upperCase" => .Upper, "capitalize" => .Capitalize, "camelCase" => .Camel,
+        "snakeCase" => .Snake, "kebabCase" => .Kebab, "pascalCase" => .Pascal,
+        _ => fail rule_error("unknown variant `$s`, expected one of `lowerCase`, `upperCase`, `capitalize`, `camelCase`, `snakeCase`, `kebabCase`, `pascalCase`"),
+    }
+}
+
+priv fn parse_seps(names: Vec<str>) -> Separators fails { RuleError } {
+    let out = Separators { chars: [], case_change: false }
+    for n in names {
+        match n {
+            "caseChange" => { out.case_change = true }
+            "dash" => { out.chars.push('-') }
+            "dot" => { out.chars.push('.') }
+            "slash" => { out.chars.push('/') }
+            "space" => { out.chars.push(' ') }
+            "underscore" => { out.chars.push('_') }
+            _ => { fail rule_error("unknown variant `$n`, expected one of `caseChange`, `dash`, `dot`, `slash`, `space`, `underscore`") }
+        }
+    }
+    out
+}
+
+pub fn yaml_strs(d: yaml.Doc, id: yaml.NodeId, field: str) -> Vec<str> fails { RuleError } {
+    let out: Vec<str> = []
+    for i in yaml_items(d, id, field)? { out.push(yaml_text(d, i, field)?) }
+    out
+}
+
+/// Split `name($SRC, key=value, ...)` into its name, source and arguments.
+priv fn split_call(src: str) -> (str, str, Vec<(str, str)>) fails { RuleError } {
+    let bad = rule_error("`$src` has syntax error.")
+    let s = src.trim()
+    let open = s.find("(") ?? fail bad
+    let body = s[open + 1..s.len()].clone()
+    if body.ends_with(")") { body = body[0..body.len() - 1].clone() }
+    let comma = body.find(",") ?? fail bad
+    let args: Vec<(str, str)> = []
+    let rest = body[comma + 1..body.len()].trim()
+    while !rest.is_empty() {
+        let eq = rest.find("=") ?? fail bad
+        let val = rest[eq + 1..rest.len()].trim_start()
+        let n: u64 = 0
+        let q: u8 = if val.is_empty() { 0 } else { val.byte(0) }
+        if q == '[' { n = (val.find("]") ?? fail bad) + 1 } else if q is '\'' | '"' {
+            let i: u64 = 1
+            while i < val.len() {
+                if (q == '"' && val.byte(i) == '\\') || (q == '\'' && val.byte(i) == '\'' && i + 1 < val.len() && val.byte(i + 1) == '\'') { i += 2; continue }
+                if val.byte(i) == q { n = i + 1; break }
+                i += 1
+            }
+        } else { n = val.find(",") ?? val.len() }
+        if n == 0 { fail bad }
+        args.push((rest[0..eq].trim(), val[0..n].clone()))
+        rest = val[n..val.len()].trim()
+        while rest.starts_with(",") { rest = rest[1..rest.len()].clone() }
+        rest = rest.trim()
+    }
+    (s[0..open].trim(), body[0..comma].trim(), args)
+}
+
+/// Compile one `transform` entry, in object or string form.
+pub fn RuleSet.yaml_transform(mut rs: RuleSet, d: yaml.Doc, key: str, id: yaml.NodeId) -> Trans fails { RuleError } {
+    let name = rs.names.intern(key)
+    let r = d.resolve(id) ?? id
+    if !(d.kind(r) is .Map) {
+        // The string form is the object form with YAML values, so rebuild that and compile it.
+        let (func, source, args) = split_call(yaml_text(d, r, "transform")?) catch { RuleError { chain } => fail caused("Cannot parse transform string.", RuleError { chain }) }
+        if !(func is "convert" | "replace" | "substring" | "rewrite") { fail caused("Cannot parse transform string.", rule_error("`$func` is not a valid transformation.")) }
+        let text = "$func:\n  source: '$source'\n"
+        for a in args { text.push("  ${a.0}: ${a.1}\n") }
+        let inner = yaml.parse(text) catch { yaml.Error { msg, .. } => fail caused("Cannot parse transform string.", rule_error(msg)) }
+        return rs.yaml_transform(inner, key, inner.root_id() ?? fail rule_error("Invalid argument value."))?
+    }
+    let ops = yaml_pairs(d, r, "transform")?
+    if ops.len() != 1 { fail rule_error("data did not match any variant of untagged enum Transformation") }
+    let f = Fields { pairs: yaml_pairs(d, ops[0].1, ops[0].0)? }
+    let src = yaml_text(d, f.get("source") ?? fail rule_error("missing field `source`"), "source")?
+    let v = read_var(std.bytes.of_str(src), ['$']) ?? fail rule_error("source `$src` should be $$-prefixed.")
+    if !(v.tag is .Capture | .MultiCapture) { fail rule_error("source `$src` should be $$-prefixed.") }
+    let source = rs.names.intern(src[v.name_at..src.len()].clone())
+    let op: Operation = match ops[0].0 {
+        "substring" => Operation.Substring {
+            start: if f.get("startChar") is .Some(n) { .Some(d.as_i64(n) ?? fail rule_error("invalid type for `startChar`, expected a number")) } else { .None },
+            end: if f.get("endChar") is .Some(n) { .Some(d.as_i64(n) ?? fail rule_error("invalid type for `endChar`, expected a number")) } else { .None },
+        },
+        "replace" => {
+            let pat = yaml_text(d, f.get("replace") ?? fail rule_error("Argument `replace` is required."), "replace")?
+            let re = regex.Matcher.compile(pat, budget: .Runtime) catch { regex.Refused { why, .. } => fail caused("Invalid regex.", rule_error(why)) }
+            rs.regexes.push(move re)
+            Operation.Replace { regex: (rs.regexes.len() - 1).to_u32(), by: yaml_text(d, f.get("by") ?? fail rule_error("Argument `by` is required."), "by")? }
+        }
+        "convert" => Operation.Convert {
+            case: parse_case(yaml_text(d, f.get("toCase") ?? fail rule_error("Argument `to_case` is required."), "toCase")?)?,
+            by: parse_seps(if f.get("separatedBy") is .Some(n) { yaml_strs(d, n, "separatedBy")? } else { ["caseChange", "dash", "dot", "slash", "space", "underscore"] })?,
+        },
+        "rewrite" => Operation.Rewrite {
+            rewriters: yaml_strs(d, f.get("rewriters") ?? fail rule_error("Argument `rewriters` is required."), "rewriters")?,
+            join: if f.get("joinBy") is .Some(n) { .Some(yaml_text(d, n, "joinBy")?) } else { .None },
+        },
+        other => fail rule_error("unknown variant `$other`, expected one of `substring`, `replace`, `convert`, `rewrite`"),
+    }
+    Trans { name: name, source: source, multi: v.tag == .MultiCapture, op: op }
+}
+
+/// Order transforms so each runs after the ones it reads.
+pub fn order_transforms(ts: Vec<Trans>, names: Names) -> Vec<Trans> fails { RuleError } {
+    let out: Vec<Trans> = []
+    let done = Vec.filled<bool>(ts.len(), false)
+    while out.len() < ts.len() {
+        let before = out.len()
+        let stuck: u32 = 0
+        for i in 0..ts.len() {
+            if done[i] { continue }
+            let ready = true
+            for j in 0..ts.len() { if !done[j] && ts[j].name == ts[i].source { ready = false } }
+            if ready { done[i] = true; out.push(ts[i].clone()) } else { stuck = ts[i].name }
+        }
+        if out.len() == before { fail rule_error("`${names.list[stuck.to_u64()]}` has a cyclic dependency.") }
+    }
+    out
+}
+
+// ---- Running ------------------------------------------------------------------------------------
+
+/// Expand `$1`, `${1}`, `$name` and `$$` the way Rust's `Regex::replace_all` does.
+priv fn regex_replace(re: regex.Matcher, s: str, by: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for c in re.captures_all(s) {
+        let whole = c.get(0) ?? continue
+        out.push_str(s[at..whole.lo])
+        at = whole.hi
+        let i: u64 = 0
+        while i < by.len() {
+            if by.byte(i) != '$' || i + 1 >= by.len() { out.push_byte(by.byte(i)); i += 1; continue }
+            if by.byte(i + 1) == '$' { out.push_byte('$'); i += 2; continue }
+            let braced = by.byte(i + 1) == '{'
+            let from = if braced { i + 2 } else { i + 1 }
+            let to = from
+            while to < by.len() && (if braced { by.byte(to) != '}' } else { is_word(by.byte(to)) }) { to += 1 }
+            if to == from || (braced && to >= by.len()) { out.push_byte('$'); i += 1; continue }
+            let name = by[from..to].clone()
+            let group: Option<u64> = try { .Some(std.num.parse_u64(name)?) } catch { _ => re.capture_index(name) }
+            if group is .Some(g) { if c.get(g) is .Some(sp) { out.push_str(s[sp.lo..sp.hi]) } }
+            i = if braced { to + 1 } else { to }
+        }
+    }
+    out.push_str(s[at..s.len()])
+    out.to_str() ?? s.clone()
+}
+
+pub fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+priv fn var_text(t: Tree, e: Env, name: u32, multi: bool) -> Option<Vec<u8>> {
+    if e.lookup(name, multi) is .Some(b) {
+        if b.count == 0 { return .None }
+        let (from, to) = t.binding_span(b)
+        return .Some(t.src.slice(from, to))
+    }
+    if !multi { for v in e.transformed { if v.name == name { return .Some(v.text.clone()) } } }
+    .None
+}
+
+priv struct Splice { pub start: u64, pub end: u64, pub text: Vec<u8> }
+
+priv fn RuleSet.rewrite(rs: RuleSet, tr: Trans, ids: Vec<str>, join: Option<str>, all: Vec<Rewriter>, t: Tree, e: Env, enclosing: Env) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let .Some(b) = e.lookup(tr.source, tr.multi) else { return out }
+    if b.count == 0 { return out }
+    let (from, to) = t.binding_span(b)
+    let edits: Vec<Splice> = []
+    let root = b.first
+    for _k in 0..b.count {
+        let next = t.nodes[root.to_u64()].next
+        for i in root..next {
+            for id in ids {
+                let w = all.len()
+                for j in 0..all.len() { if all[j].id == id { w = j } }
+                if w == all.len() { continue }
+                // Each attempt sees the rule's captures, never another attempt's.
+                let inner = enclosing.clone()
+                if rs.core_matches(all[w].core, t, i, mut inner) is .Some(n) {
+                    rs.apply_transforms(all[w].transforms, all, t, mut inner, enclosing)
+                    let (s, x) = rs.fix_range(all[w].fix, t, n, inner)
+                    edits.push(Splice { start: s.to_u64(), end: x.to_u64(), text: all[w].fix.template.render(t, inner, t.nodes[n.to_u64()].start) })
+                    break
+                }
+            }
+        }
+        root = next
+    }
+    let at = from
+    let first = true
+    for x in edits {
+        if x.start < at && !(first && join.is_some()) { continue }
+        if join is .Some(j) { if !first { for c in std.bytes.of_str(j) { out.push(c) } } } else { for k in at..x.start { out.push(t.src[k]) } }
+        for c in x.text { out.push(c) }
+        at = x.end
+        first = false
+    }
+    if join.is_none() { for k in at..to { out.push(t.src[k]) } }
+    out
+}
+
+/// Compute `ts` in order into `e.transformed`. Rewriters start from the captures in `enclosing`.
+pub fn RuleSet.apply_transforms(rs: RuleSet, ts: Vec<Trans>, all: Vec<Rewriter>, t: Tree, mut e: Env, enclosing: Env) {
+    for tr in ts {
+        let text: Vec<u8> = []
+        if tr.op is .Rewrite { rewriters, join } {
+            text = rs.rewrite(tr, rewriters, join, all, t, e, enclosing)
+        } else if var_text(t, e, tr.source, tr.multi) is .Some(raw) {
+            let s = std.text.from_utf8_slice(raw) ?? ""
+            let res = match tr.op {
+                .Substring { start, end } => substring(s, start, end),
+                .Replace { regex, by } => regex_replace(rs.regexes[regex.to_u64()], s, by),
+                .Convert { case, by } => convert_case(s, case, by),
+                .Rewrite { .. } => "",
+            }
+            text = std.bytes.of_str(res)
+        }
+        // Multi-line results lose the indentation their source had in the file.
+        if e.lookup(tr.source, tr.multi) is .Some(b) {
+            if b.count > 0 {
+                let flat: Vec<u8> = []
+                push_reindented(mut flat, text, indent_at(t.src, t.nodes[b.first.to_u64()].start.to_u64()), 0)
+                text = flat
+            }
+        }
+        e.transformed.push(Transformed { name: tr.name, text: text })
+    }
+}
+
+/// The range a fix replaces at node `n`.
+pub fn RuleSet.fix_range(rs: RuleSet, f: Fix, t: Tree, n: u32, env: Env) -> (u32, u32) {
+    let node = t.nodes[n.to_u64()]
+    let start = node.start
+    let end = node.end
+    let e = env.clone()
+    if f.start is .Some(r) { if rs.matches(r, t, n, mut e) is .Some(at) { start = t.nodes[at.to_u64()].start } }
+    if f.end is .Some(r) { if rs.matches(r, t, n, mut e) is .Some(at) { end = t.nodes[at.to_u64()].end } }
+    (start, end)
+}

@@ -1,0 +1,86 @@
+namespace bdtg
+
+/// Finds the line of a byte offset in one source text. Short moves rescan what lies between; the first
+/// long one indexes every line, so matches spanning whole classes stay cheap.
+pub struct Cursor {
+    pub pos: u64
+    pub line: u64
+    pub line_start: u64
+    /// Offsets where lines start; empty until a long move needs them.
+    starts: Vec<u32>
+}
+
+pub fn Cursor.new() -> Cursor { Cursor { pos: 0, line: 0, line_start: 0, starts: [] } }
+
+pub fn Cursor.seek(mut c: Cursor, src: [u8], to: u64) {
+    let gap = if to > c.pos { to - c.pos } else { c.pos - to }
+    if gap > 512 { c.jump(src, to) } else if to >= c.pos {
+        for i in c.pos..to {
+            if src[i] == '\n' { c.line += 1; c.line_start = i + 1 }
+        }
+    } else if to < c.line_start {
+        for i in to..c.pos { if src[i] == '\n' { c.line -= 1 } }
+        let s = to
+        while s > 0 && src[s - 1] != '\n' { s -= 1 }
+        c.line_start = s
+    }
+    c.pos = to
+}
+
+@inline(never)
+priv fn Cursor.jump(mut c: Cursor, src: [u8], to: u64) {
+    if c.starts.is_empty() {
+        c.starts.push(0)
+        let i = std.bytes.find_byte(src, 0, src.len(), '\n')
+        while i < src.len() {
+            c.starts.push((i + 1).to_u32())
+            i = std.bytes.find_byte(src, i + 1, src.len(), '\n')
+        }
+    }
+    let lo: u64 = 0
+    let hi = c.starts.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if c.starts[mid].to_u64() <= to { lo = mid } else { hi = mid }
+    }
+    c.line = lo
+    c.line_start = c.starts[lo].to_u64()
+}
+
+/// Characters from the start of the line to the current offset.
+pub fn Cursor.column(c: Cursor, src: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in c.line_start..c.pos { if (src[i] & 192) != 128 { n += 1 } }
+    n
+}
+
+/// The lines around a match: `from..start` precedes it, `end..to` follows it.
+@derive(Copy)
+pub struct Around { pub from: u64, pub to: u64, pub start_line: u64 }
+
+/// Whole lines covering `start..end` plus `before`/`after` lines. `line` is the line of `start`.
+pub fn around(src: [u8], start: u64, end0: u64, line: u64, before: u64, after: u64) -> Around {
+    let end = std.num.min(end0, src.len())
+    let from = start
+    let left = before + 1
+    while from > 0 {
+        if src[from - 1] == '\n' {
+            left -= 1
+            if left == 0 { break }
+        }
+        from -= 1
+    }
+    let to = end
+    let more = after + 1
+    while to < src.len() {
+        if src[to] == '\n' {
+            more -= 1
+            if more == 0 { break }
+        }
+        to += 1
+    }
+    // Drop the `\r` of a CRLF ending, except on an otherwise empty last line.
+    if to > end && to < src.len() && src[to - 1] == '\r' && !(to >= 2 && src[to - 2] == '\n') { to -= 1 }
+    let offset = if left == 0 { before } else { before + 1 - left }
+    Around { from: from, to: to, start_line: line - offset }
+}

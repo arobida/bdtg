@@ -1,0 +1,225 @@
+namespace bdtg
+
+/// ANSI codes for the text printers; every field is empty when colour is off.
+pub struct Paint {
+    pub on: bool
+    pub path: str
+    pub hit: str
+    pub dim: str
+    pub insert: str
+    pub delete: str
+    pub hunk: str
+    pub strong: str
+    pub note: str
+    pub reset: str
+}
+
+pub fn Paint.new(on: bool) -> Paint {
+    if !on { return Paint { on: false, path: "", hit: "", dim: "", insert: "", delete: "", hunk: "", strong: "", note: "", reset: "" } }
+    Paint {
+        on: true, path: "\x1b[3;36m", hit: "\x1b[1;31m", dim: "\x1b[2m", insert: "\x1b[38;5;35m",
+        delete: "\x1b[38;5;161m", hunk: "\x1b[34m", strong: "\x1b[1m", note: "\x1b[3m", reset: "\x1b[0m",
+    }
+}
+
+pub fn print_path(mut out: std.bytes.Bytes, p: Paint, path: str) {
+    out.push_str(p.path)
+    out.push_str(path)
+    out.push_str(p.reset)
+    out.push_byte('\n')
+}
+
+/// End of the line starting at `from`, and where the next one starts. Splits like Rust's `lines()`.
+@inline
+priv fn line_end(s: [u8], from: u64) -> (u64, u64) {
+    let e = from
+    while e < s.len() && s[e] != '\n' { e += 1 }
+    let stop = if e < s.len() && e > from && s[e - 1] == '\r' { e - 1 } else { e }
+    (stop, if e < s.len() { e + 1 } else { e })
+}
+
+priv fn push_hit(mut out: std.bytes.Bytes, p: Paint, s: [u8]) {
+    let i: u64 = 0
+    while i < s.len() {
+        if i > 0 { out.push_byte('\n') }
+        let (stop, next) = line_end(s, i)
+        out.push_str(p.hit)
+        out.push_bytes(s[i..stop])
+        out.push_str(p.reset)
+        i = next
+    }
+}
+
+pub fn digits(n: u64) -> u64 {
+    let d: u64 = 1
+    let k = n
+    while k >= 10 { k = k / 10; d += 1 }
+    d
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, n: Option<u64>, width: u64) {
+    let used: u64 = 0
+    if n is .Some(v) { out.push_u64(v); used = digits(v) }
+    while used < width { out.push_byte(' '); used += 1 }
+}
+
+/// Print a block of source lines. Returns the gutter width used under a heading.
+priv fn flush_block(mut out: std.bytes.Bytes, p: Paint, path: str, heading: bool, block: std.bytes.Bytes, first_line: u64) -> u64 {
+    let s = block.view_of()
+    let count: u64 = 0
+    let i: u64 = 0
+    if heading { while i < s.len() { let (_stop, next) = line_end(s, i); i = next; count += 1 } }
+    let width = digits(count + first_line)
+    i = 0
+    let line = first_line
+    while i < s.len() {
+        let (stop, next) = line_end(s, i)
+        if heading {
+            out.push_str(p.dim)
+            push_padded(mut out, .Some(line), width)
+            out.push_str(p.reset)
+            out.push_str("│")
+        } else {
+            out.push_str(path)
+            out.push_byte(':')
+            out.push_u64(line)
+            out.push_byte(':')
+        }
+        out.push_bytes(s[i..stop])
+        out.push_byte('\n')
+        i = next
+        line += 1
+    }
+    width
+}
+
+/// Grep-style output for one file; `heading` puts the path on its own line.
+pub fn print_matches(mut out: std.bytes.Bytes, p: Paint, heading: bool, path: str, t: Tree, found: Vec<Found>, before: u64, after: u64) {
+    if heading { print_path(mut out, p, path) }
+    if found.is_empty() { return }
+    let src = t.src.view_of()
+    let c = Cursor.new()
+    let block = std.bytes.Bytes.new()
+    let first_line: u64 = 0
+    let last_line: u64 = 0
+    let last_end: u64 = 0
+    let trail_to: u64 = 0
+    for i in 0..found.len() {
+        let start = found[i].start.to_u64()
+        let end = found[i].end.to_u64()
+        // Preorder: anything starting earlier than this is nested in a match already printed.
+        if i > 0 && start < last_end { continue }
+        c.seek(src, start)
+        let a = around(src, start, end, c.line, before, after)
+        if i > 0 && a.start_line <= last_line + after {
+            block.push_bytes(src[last_end..start])
+        } else {
+            if i > 0 {
+                block.push_bytes(src[last_end..trail_to])
+                let width = flush_block(mut out, p, path, heading, block, first_line)
+                if before + after > 0 {
+                    if heading {
+                        for _k in 0..width { out.push_str("╴") }
+                        out.push_str("┤\n")
+                    } else { out.push_str("--\n") }
+                }
+                block.clear()
+            }
+            c.seek(src, end)
+            first_line = a.start_line + 1
+            last_line = c.line + 1
+            block.push_bytes(src[a.from..start])
+        }
+        push_hit(mut block, p, src[start..end])
+        last_end = end
+        trail_to = a.to
+    }
+    block.push_bytes(src[last_end..trail_to])
+    let _ = flush_block(mut out, p, path, heading, block, first_line)
+    if heading { out.push_byte('\n') }
+}
+
+/// Start offset of every line, plus the total length.
+priv fn line_starts(s: [u8]) -> Vec<u64> {
+    let v: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        v.push(i)
+        while i < s.len() && s[i] != '\n' { i += 1 }
+        i += 1
+    }
+    v.push(s.len())
+    v
+}
+
+priv fn diff_line(mut out: std.bytes.Bytes, p: Paint, ink: str, sign: str, old: Option<u64>, new: Option<u64>, ow: u64, nw: u64, text: [u8]) {
+    let gutter = if sign == " " { p.dim } else { ink }
+    let reset = if ink == "" { "" } else { p.reset }
+    out.push_str(gutter)
+    push_padded(mut out, old, ow)
+    out.push_str(p.reset)
+    out.push_byte(' ')
+    out.push_str(gutter)
+    push_padded(mut out, new, nw)
+    out.push_str(p.reset)
+    out.push_str("│$ink$sign$reset$ink")
+    out.push_bytes(text)
+    out.push_str(reset)
+    if text.len() == 0 || text[text.len() - 1] != '\n' { out.push_byte('\n') }
+}
+
+/// Numbered diff of two whole files with `context` lines around each change.
+/// shortcut: no intra-line emphasis under colour, add when someone asks for word-level highlights.
+pub fn print_diff(mut out: std.bytes.Bytes, p: Paint, old: [u8], new: [u8], context: u64) {
+    let edits = diff.diff_lines(old, new)
+    let a = line_starts(old)
+    let b = line_starts(new)
+    let i: u64 = 0
+    while i < edits.len() {
+        if edits[i].op is .Equal { i += 1; continue }
+        // A hunk runs until an equal stretch longer than twice the context.
+        let last = i
+        let j = i + 1
+        while j < edits.len() {
+            if edits[j].op is .Equal { if edits[j].a_len > 2 * context { break } } else { last = j }
+            j += 1
+        }
+        let lead = if i > 0 { std.num.min(context, edits[i - 1].a_len) } else { 0 }
+        let tail = if last + 1 < edits.len() { std.num.min(context, edits[last + 1].a_len) } else { 0 }
+        let a0 = edits[i].a_start - lead
+        let b0 = edits[i].b_start - lead
+        let a1 = edits[last].a_start + edits[last].a_len + tail
+        let b1 = edits[last].b_start + edits[last].b_len + tail
+        let ow = digits(a1)
+        let nw = digits(b1)
+        out.push_str("${p.hunk}@@ -$a0,${a1 - a0} +$b0,${b1 - b0} @@${p.reset}\n")
+        for k in 0..lead { diff_line(mut out, p, "", " ", .Some(a0 + k + 1), .Some(b0 + k + 1), ow, nw, old[a[a0 + k]..a[a0 + k + 1]]) }
+        for e in i..=last {
+            let d = edits[e]
+            match d.op {
+                .Equal => { for k in 0..d.a_len { diff_line(mut out, p, "", " ", .Some(d.a_start + k + 1), .Some(d.b_start + k + 1), ow, nw, old[a[d.a_start + k]..a[d.a_start + k + 1]]) } }
+                .Delete => { for k in d.a_start..d.a_start + d.a_len { diff_line(mut out, p, p.delete, "-", .Some(k + 1), .None, ow, nw, old[a[k]..a[k + 1]]) } }
+                .Insert => { for k in d.b_start..d.b_start + d.b_len { diff_line(mut out, p, p.insert, "+", .None, .Some(k + 1), ow, nw, new[b[k]..b[k + 1]]) } }
+            }
+        }
+        for k in 0..tail { diff_line(mut out, p, "", " ", .Some(a1 - tail + k + 1), .Some(b1 - tail + k + 1), ow, nw, old[a[a1 - tail + k]..a[a1 - tail + k + 1]]) }
+        i = last + 1
+    }
+}
+
+/// Apply each finding's first edit, skipping any that overlaps an earlier one. Returns how many applied.
+pub fn apply_edits(src: [u8], found: Vec<Found>, mut out: std.bytes.Bytes) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 0
+    for i in 0..found.len() {
+        if found[i].edits.is_empty() { continue }
+        let s = found[i].edits[0].start.to_u64()
+        if s < at { continue }
+        out.push_bytes(src[at..s])
+        out.push_bytes(found[i].edits[0].text)
+        at = found[i].edits[0].end.to_u64()
+        n += 1
+    }
+    out.push_bytes(src[at..src.len()])
+    n
+}

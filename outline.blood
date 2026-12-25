@@ -1,0 +1,387 @@
+namespace bdtg
+
+// The `outline` command: symbols, imports, exports and members of source files.
+
+priv const SYMBOLS: [str; 26] = ["file", "module", "namespace", "package", "class", "struct", "enum", "interface", "function", "method", "constructor", "property", "field", "enumMember", "variable", "constant", "string", "number", "boolean", "array", "object", "key", "null", "event", "operator", "typeParameter"]
+/// ANSI foreground of each symbol type, parallel to `SYMBOLS`.
+priv const SYMBOL_INK: [str; 26] = ["36", "36", "36", "36", "34", "34", "35", "31", "32", "32", "32", "33", "33", "35", "38;5;214", "38;5;214", "38;5;208", "38;5;208", "38;5;208", "38;5;208", "34", "33", "38;5;208", "38;5;39", "38;5;39", "31"]
+
+@derive(Copy, Eq)
+pub enum Items { Auto, Structure, Exports, Imports, All }
+@derive(Copy, Eq)
+pub enum View { Auto, Names, Signatures, Digest, Expanded }
+
+pub struct OutlineArgs {
+    pub lang: Option<str>
+    pub json: Option<JsonStyle>
+    pub color: bool
+    pub items: Items
+    pub view: View
+    pub types: Option<str>
+    pub filter: Option<str>
+    pub pub_members: bool
+    pub rules: Vec<str>
+    pub no_default: bool
+    pub config: Option<str>
+    pub allow_native: Option<bool>
+    pub input: Input
+}
+
+priv enum Flag { Fixed(bool), Rule(u32) }
+
+priv struct Extractor {
+    pub id: str, pub lang: u32, pub set: RuleSet, pub core: u32, pub symbol: u64, pub transforms: Vec<Trans>, pub rewriters: Vec<Rewriter>,
+    pub name: Template, pub signature: Option<Template>, pub parents: Vec<str>, pub member: bool, pub imported: Flag, pub public: Flag,
+}
+
+priv struct Entry { pub symbol: u64, pub name: str, pub signature: str, pub start: u32, pub end: u32, pub line: u64, pub kind: str, pub imported: bool, pub public: bool, pub members: Vec<Entry> }
+
+priv struct OutlinePlan { pub rules: Vec<Extractor>, pub items: Items, pub view: View, pub types: Option<Vec<u64>>, pub filter: Option<regex.Matcher>, pub pub_members: bool, pub show_empty: bool }
+
+priv fn outline_failure(what: str, chain: Vec<str>) -> Failure { Failure { title: what.clone(), help: "Please check the outline rules or arguments.", link: "/reference/cli.html", chain: chain.clone(), code: 2 } }
+
+priv fn RuleSet.yaml_flag(mut rs: RuleSet, d: yaml.Doc, f: Fields, key: str, dflt: bool) -> Flag needs { TreeSitter } fails { RuleError } {
+    let .Some(v) = f.get(key) else { return .Fixed(dflt) }
+    if d.as_bool(v) is .Some(b) { return .Fixed(b) }
+    .Rule(rs.yaml_rule(d, v)?)
+}
+
+/// Whether a rule could still produce a wanted entry; decided before matching, as the first match wins.
+priv fn retained(p: OutlinePlan, e: Extractor) -> bool {
+    if e.member {
+        if !(p.view is .Digest | .Expanded) { return false }
+        return !p.pub_members || !(e.public is .Fixed(false))
+    }
+    if p.types is .Some(t) { if !t.contains(e.symbol) { return false } }
+    if p.items is .Exports && e.public is .Fixed(false) { return false }
+    if p.items is .Structure && e.imported is .Fixed(true) { return false }
+    !(p.items is .Imports && e.imported is .Fixed(false))
+}
+
+priv fn load_extractors(text: str, langs: Vec<LangDef>, mut out: Vec<Extractor>) needs { TreeSitter } fails { RuleError } {
+    let d = match try yaml.parse_all(text) { .Ok(d) => d, .Err(e) => fail rule_error(e.msg) }
+    for i in 0..d.doc_count() {
+        let .Some(root) = d.doc_root(i) else { continue }
+        if d.is_null(root) { continue }
+        let f = Fields { pairs: yaml_pairs(d, root, "outline")? }
+        let id = yaml_text(d, f.get("id") ?? fail rule_error("missing field `id`"), "id")?
+        let lname = yaml_text(d, f.get("language") ?? fail rule_error("missing field `language`"), "language")?
+        let lang = lang_of_name(langs, lname) ?? fail rule_error("$lname is not supported!")
+        let sym = yaml_text(d, f.get("symbolType") ?? fail rule_error("missing field `symbolType`"), "symbolType")?
+        let symbol = symbol_index(sym) ?? fail rule_error("unknown symbolType `$sym`")
+        let member = yaml_text(d, f.get("role") ?? fail rule_error("missing field `role`"), "role")? == "member"
+        let rs = RuleSet.new(lang, langs[lang.to_u64()].expando)
+        let core = rs.add_core(d, f)?
+        let ts = rs.add_transforms(d, f)?
+        let rewriters: Vec<Rewriter> = []
+        if f.get("rewriters") is .Some(list) {
+            for r in yaml_items(d, list, "rewriters")? {
+                let rf = Fields { pairs: yaml_pairs(d, r, "rewriters")? }
+                rewriters.push(rs.add_rewriter(d, rf, yaml_text(d, rf.get("id") ?? fail rule_error("missing field `id`"), "id")?, rs.check_vars(core, ts, [], [])?)?)
+            }
+        }
+        let name = Template.compile(yaml_text(d, f.get("name") ?? fail rule_error("missing field `name`"), "name")?, mut rs.names)
+        let sig: Option<Template> = if f.get("signature") is .Some(s) { .Some(Template.compile(yaml_text(d, s, "signature")?, mut rs.names)) } else { .None }
+        let imported = rs.yaml_flag(d, f, "isImport", false)?
+        let public = rs.yaml_flag(d, f, if member { "isPublic" } else { "isExported" }, true)?
+        let parents = if f.get("parentRuleIds") is .Some(p) { yaml_strs(d, p, "parentRuleIds")? } else { [] }
+        out.push(Extractor { id: id, lang: lang, core: core, symbol: symbol, transforms: ts, rewriters: rewriters, name: name, signature: sig, parents: parents, member: member, imported: imported, public: public, set: move rs })
+    }
+}
+
+priv fn symbol_index(s: str) -> Option<u64> {
+    for i in 0..SYMBOLS.len() { if SYMBOLS[i] == s { return .Some(i) } }
+    .None
+}
+
+priv fn holds(f: Flag, x: Extractor, t: Tree, n: u32, e: Env) -> bool {
+    match f {
+        .Fixed(b) => b,
+        .Rule(r) => { let own = e.clone(); x.set.matches(r, t, n, mut own).is_some() }
+    }
+}
+
+/// The trimmed source line `line` lines below the start of `text`.
+priv fn trimmed_line(text: str, line: u64) -> str {
+    let all = text.lines()
+    if line < all.len() { all[line].trim() } else { "" }
+}
+
+priv fn default_signature(x: Extractor, t: Tree, n: u32, e: Env) -> str {
+    let node = t.nodes[n.to_u64()]
+    let text = std.text.from_utf8_slice(t.text(n)) ?? ""
+    // With a plain `$NAME` as the name, the line that holds the name says most.
+    let parts = x.name.parts.clone()
+    if parts.len() == 2 && parts[0].start == parts[0].end && parts[1].start == parts[1].end {
+        if parts[0].name is .Some(v) {
+            if e.lookup(v, parts[0].multi) is .Some(b) {
+                let at = t.nodes[b.first.to_u64()].start.to_u64()
+                let base = node.start.to_u64()
+                if b.count > 0 && at >= base {
+                    let line = std.bytes.count_byte(t.src[base..at], '\n')
+                    let out = trimmed_line(text, line)
+                    if !out.is_empty() { return out }
+                }
+            }
+        }
+    }
+    for l in text.lines() { if !l.trim().is_empty() { return l.trim() } }
+    ""
+}
+
+priv fn extract_one(x: Extractor, t: Tree, n: u32, mut e: Env, signature: bool, mut c: Cursor) -> Entry needs { TreeSitter } {
+    if x.transforms.len() > 0 {
+        let outer = e.clone()
+        x.set.apply_transforms(x.transforms, x.rewriters, t, mut e, outer)
+    }
+    let node = t.nodes[n.to_u64()]
+    c.seek(t.src, node.start.to_u64())
+    Entry {
+        symbol: x.symbol, name: std.text.from_utf8(x.name.render(t, e, node.start)) ?? "",
+        signature: if !signature { "" } else if x.signature is .Some(s) { std.text.from_utf8(s.render(t, e, node.start)) ?? "" } else { default_signature(x, t, n, e) },
+        start: node.start, end: node.end, line: c.line, kind: kind_text(t.lang, node.kind),
+        imported: holds(x.imported, x, t, n, e), public: holds(x.public, x, t, n, e), members: [],
+    }
+}
+
+/// First extractor among `among` that matches node `i`.
+priv fn first_match(p: OutlinePlan, among: Vec<u64>, t: Tree, i: u32, mut e: Env) -> Option<(u64, u32)> {
+    let kind = t.nodes[i.to_u64()].kind
+    for x in among {
+        if !p.rules[x].set.cores[p.rules[x].core.to_u64()].kinds.contains(kind) { continue }
+        if p.rules[x].set.core_matches(p.rules[x].core, t, i, mut e) is .Some(n) { return .Some((x, n)) }
+    }
+    .None
+}
+
+priv fn outline_tree(p: OutlinePlan, t: Tree) -> Vec<Entry> needs { TreeSitter } {
+    let out: Vec<Entry> = []
+    let tops: Vec<u64> = []
+    for i in 0..p.rules.len() { if p.rules[i].lang == t.lang && !p.rules[i].member { tops.push(i) } }
+    if tops.is_empty() { return out }
+    let c = Cursor.new()
+    let e = Env.new()
+    let clean = Mark { bound: 0, labels: 0, end: 0 }
+    // `--match` looks at signatures even when only names are printed.
+    let signed = p.filter.is_some() || p.view != .Names
+    let i: u32 = 0
+    while i.to_u64() < t.nodes.len() {
+        e.rollback(clean)
+        e.transformed.clear()
+        let .Some(hit) = first_match(p, tops, t, i, mut e) else { i += 1; continue }
+        let item = extract_one(p.rules[hit.0], t, hit.1, mut e, signed, mut c)
+        let next = t.nodes[i.to_u64()].next
+        let inner: Vec<u64> = []
+        for k in 0..p.rules.len() { if p.rules[k].member && p.rules[k].lang == t.lang && p.rules[k].parents.contains(p.rules[hit.0].id) { inner.push(k) } }
+        if inner.len() > 0 {
+            let m = i + 1
+            while m < next {
+                e.rollback(clean)
+                e.transformed.clear()
+                let .Some(mh) = first_match(p, inner, t, m, mut e) else { m += 1; continue }
+                let one = extract_one(p.rules[mh.0], t, mh.1, mut e, p.view == .Expanded, mut c)
+                if !p.pub_members || one.public { item.members.push(one) }
+                m = t.nodes[m.to_u64()].next
+            }
+        }
+        i = next
+        let keep = match p.items { .Structure => !item.imported, .Imports => item.imported, .Exports => item.public, _ => true }
+        if !keep { continue }
+        if p.filter is .Some(re) { if !re.is_match_bytes_at(std.bytes.of_str(item.name), 0) && !re.is_match_bytes_at(std.bytes.of_str(item.signature), 0) { continue } }
+        out.push(item)
+    }
+    out
+}
+
+// ---- Output -------------------------------------------------------------------------------------
+
+priv fn entry_json(mut out: std.bytes.Bytes, mut c: Cursor, src: [u8], e: Entry, member: bool) {
+    out.push_str("{\"role\":\"${if member { "member" } else { "item" }}\",\"symbolType\":\"${SYMBOLS[e.symbol]}\",\"name\":")
+    push_json_str(mut out, std.bytes.of_str(e.name))
+    out.push_str(",\"range\":{\"byteOffset\":{\"start\":${e.start},\"end\":${e.end}},\"start\":")
+    c.seek(src, e.start.to_u64())
+    json_position(mut out, c, src)
+    out.push_str(",\"end\":")
+    c.seek(src, e.end.to_u64())
+    json_position(mut out, c, src)
+    out.push_str("},\"signature\":")
+    push_json_str(mut out, std.bytes.of_str(e.signature))
+    out.push_str(",\"astKind\":")
+    push_json_str(mut out, std.bytes.of_str(e.kind))
+    if member { out.push_str(",\"isPublic\":${e.public}}"); return }
+    out.push_str(",\"isImport\":${e.imported},\"isExported\":${e.public}")
+    for i in 0..e.members.len() {
+        out.push_str(if i == 0 { ",\"members\":[" } else { "," })
+        entry_json(mut out, mut c, src, e.members[i], true)
+    }
+    out.push_str(if e.members.is_empty() { "}" } else { "]}" })
+}
+
+priv fn paint(color: bool, code: str, s: str) -> str { if color && !code.is_empty() { "\x1b[${code}m$s\x1b[0m" } else { s.clone() } }
+
+/// Names grouped by symbol type, with repeats counted. `private` names come last, dimmed.
+priv fn push_groups(mut out: std.bytes.Bytes, color: bool, indent: str, list: Vec<Entry>, items: Items, member: bool) {
+    for s in 0..SYMBOLS.len() {
+        let names: Vec<(str, u64, bool, bool)> = []
+        for pass in 0..2 {
+            for e in list {
+                if e.symbol != s || (member && e.public != (pass == 0)) || (!member && pass == 1) { continue }
+                let seen = false
+                for k in 0..names.len() { if names[k].0 == e.name { names[k].1 += 1; names[k].2 = names[k].2 || e.imported; names[k].3 = names[k].3 || e.public; seen = true } }
+                if !seen { names.push((e.name.clone(), 1, e.imported, e.public)) }
+            }
+        }
+        if names.is_empty() { continue }
+        out.push_str("$indent${paint(color, SYMBOL_INK[s], SYMBOLS[s])}: ")
+        for k in 0..names.len() {
+            if k > 0 { out.push_str(", ") }
+            let n = names[k].clone()
+            let ink = if member { if n.3 { "" } else { "2" } } else {
+                let bold = n.3 && items != .Exports
+                let slant = n.2 && items != .Imports
+                if bold && slant { "1;3" } else if bold { "1" } else if slant { "3" } else { "" }
+            }
+            out.push_str(paint(color, ink, n.0))
+            if n.1 > 1 { out.push_str(" ×${n.1}") }
+        }
+        out.push_byte('\n')
+    }
+}
+
+priv fn signature_text(e: Entry, color: bool, ink: str, around: str) -> str {
+    let s = if e.signature.is_empty() { e.name.clone() } else { e.signature.clone() }
+    if !color { return s }
+    let at = s.find(e.name) ?? return paint(true, around, s)
+    let end = at + e.name.len()
+    "${paint(true, around, s[0..at].clone())}\x1b[${ink}m${e.name}\x1b[0m${paint(true, around, s[end..s.len()].clone())}"
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, color: bool, line: u64, width: u64, gap: str, text: str) {
+    let n = std.bytes.Bytes.new()
+    push_right(mut n, line + 1, width)
+    out.push_str("${paint(color, "2", n.to_str() ?? "")}:$gap$text\n")
+}
+
+priv fn outline_text(mut out: std.bytes.Bytes, p: OutlinePlan, color: bool, path: str, list: Vec<Entry>) {
+    out.push_str("${paint(color, "4", path)}\n")
+    if list.is_empty() { out.push_str("nothing found\n"); return }
+    if p.view == .Names { push_groups(mut out, color, "", list, p.items, false); return }
+    let top: u64 = 0
+    for e in list { top = std.num.max(top, e.line + 1); for m in e.members { top = std.num.max(top, m.line + 1) } }
+    let width = digits(top)
+    let indent = ""
+    for _k in 0..width + 4 { indent.push(" ") }
+    for e in list {
+        let style = ""
+        if e.public && p.items != .Exports { style.push("1;") }
+        if e.imported && p.items != .Imports { style.push("3;") }
+        push_line(mut out, color, e.line, width, " ", signature_text(e, color, "$style${SYMBOL_INK[e.symbol]}", ""))
+        if p.view == .Digest { push_groups(mut out, color, indent, e.members, p.items, true) }
+        if p.view == .Expanded { for m in e.members { push_line(mut out, color, m.line, width, "   ", signature_text(m, color, if m.public { SYMBOL_INK[m.symbol].clone() } else { "2;${SYMBOL_INK[m.symbol]}" }, if m.public { "" } else { "2" })) } }
+    }
+}
+
+priv fn outline_file(p: OutlinePlan, a: OutlineArgs, langs: Vec<LangDef>, path: str, t: Tree, printed: std.sync.Mutex<bool>, mut out: std.bytes.Bytes) needs { TreeSitter, std.sys.Stdio } {
+    let list = outline_tree(p, t)
+    for inj in injections_in(t, langs) {
+        if inj.lang == t.lang { continue }
+        let sub = parse(inj.lang, t.src.clone(), inj.ranges)
+        if sub.nodes.len() > 0 { for e in outline_tree(p, sub) { list.push(e.clone()) } }
+    }
+    list.sort_by { x, y => x.start.cmp(y.start) }
+    if list.is_empty() && !p.show_empty { return }
+    out.clear()
+    if a.json is .Some(style) {
+        let one = std.bytes.Bytes.new()
+        let c = Cursor.new()
+        one.push_str("{\"path\":")
+        push_json_str(mut one, std.bytes.of_str(path))
+        one.push_str(",\"language\":\"${langs[t.lang.to_u64()].name}\",\"items\":[")
+        for i in 0..list.len() { if i > 0 { one.push_byte(',') }; entry_json(mut one, mut c, t.src, list[i], false) }
+        one.push_str("]}")
+        if style == .Pretty {
+            let text = one.to_str() ?? "{}"
+            out.push_str("  ${(std.json.format_pretty(text) ?? text).replace("\n", "\n  ")}\n")
+        } else { out.push_bytes(one) }
+        if style == .Stream { out.push_byte('\n') }
+    } else { outline_text(mut out, p, a.color, path, list) }
+    printed.with { mut any =>
+        let sep = if a.json is .Some(style) { match style { .Pretty => if any { ",\n" } else { "[\n" }, .Compact => if any { "," } else { "[" }, .Stream => "" } } else if any { "\n" } else { "" }
+        any = true
+        let _ = try std.sys.Stdio.write_out(sep)
+        let _ = try std.sys.Stdio.write_out(out)
+    }
+}
+
+/// The `outline` command. Returns the exit status.
+pub fn outline(a: OutlineArgs, langs: Vec<LangDef>, cwd: str) -> u8 needs { TreeSitter, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } fails { Failure } {
+    let folder = false
+    if !a.input.stdin { for i in a.input.paths { if (try std.sys.Fs.list(i)).is_ok() { folder = true } } }
+    let only: Option<u32> = .None
+    if a.lang is .Some(l) { only = .Some(lang_of_name(langs, l) ?? fail outline_failure("$l is not supported!", [])) }
+    if a.input.stdin && only.is_none() { fail outline_failure("`--lang` is required with `--stdin`.", []) }
+    let types: Option<Vec<u64>> = .None
+    if a.types is .Some(t) {
+        let v: Vec<u64> = []
+        for s in t.split(",") { v.push(symbol_index(s.trim()) ?? fail outline_failure("Unknown outline symbol type `${s.trim()}`", [])) }
+        types = .Some(v)
+    }
+    let filter: Option<regex.Matcher> = .None
+    if a.filter is .Some(m) { filter = .Some(regex.Matcher.compile(m, budget: .Runtime) catch { regex.Refused { why, .. } => fail outline_failure("Cannot parse outline item matcher", [why.clone()]) }) }
+    let p = OutlinePlan {
+        rules: [], types: types, filter: filter, pub_members: a.pub_members, show_empty: !folder,
+        items: if a.items != .Auto { a.items } else if folder { .Exports } else { .Structure },
+        view: if a.view != .Auto { a.view } else if folder { .Names } else { .Digest },
+    }
+    let found: Vec<Extractor> = []
+    try {
+        if !a.no_default { for i in 0..langs.len() {
+            // Embedded languages count too, so `--lang html` still needs the JavaScript rules.
+            let need = only.is_none()
+            if only is .Some(l) { need = l.to_u64() == i || injected_langs(langs, l.to_u64()).contains(i.to_u32()) }
+            if need { load_extractors(builtin_outline(langs[i].name), langs, mut found)? }
+        } }
+        let extra = a.rules.clone()
+        if load_project(a.config, cwd)? is .Some(proj) { for f in proj.outline { extra.push(std.path.join(proj.dir, f)) } }
+        for f in extra { load_extractors(std.sys.Fs.read_text(f) ?? fail outline_failure("Cannot read outline rules $f", []), langs, mut found)? }
+    } catch { RuleError { chain } => fail outline_failure("Cannot parse outline rules", chain), _ => ? }
+    for x in found {
+        for parent in x.parents {
+            let ok = false
+            for y in found { if y.id == parent && !y.member { ok = true } }
+            if !ok { fail outline_failure("Member rule `${x.id}` references unknown item rule `$parent`.", []) }
+        }
+    }
+    for x in found { if retained(p, x) { p.rules.push(x.clone()) } }
+
+    let printed = std.sync.Mutex.new(false)
+    if a.input.stdin {
+        let src = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()
+        let t = parse(only ?? 0, std.bytes.Bytes.into_vec(move src), [])
+        let out = std.bytes.Bytes.new()
+        if t.nodes.len() > 0 { outline_file(p, a, langs, "STDIN", t, printed, mut out) }
+    } else {
+        let wanted = Vec.filled<bool>(langs.len(), false)
+        for x in if folder { p.rules.clone() } else { found } { wanted[x.lang.to_u64()] = true }
+        for h in 0..langs.len() { for l in injected_langs(langs, h) { for x in p.rules { if x.lang == l { wanted[h] = true } } } }
+        if only is .Some(l) { for i in 0..wanted.len() { wanted[i] = i == l.to_u64() } }
+        let global_ignore = walk.resolve_global_ignore_env()
+        let jobs = std.sync.Channel.unbounded<Job>()
+        let threads = if a.input.threads == 0 { std.num.min(std.os.cpu_count(), 12) } else { a.input.threads }
+        let _ = std.tasks.run_workers<bool>(threads) { w =>
+            if w == 0 { send_jobs(a.input, langs, wanted, global_ignore, jobs); jobs.close() }
+            let out = std.bytes.Bytes.new()
+            loop {
+                let job = jobs.recv() ?? break
+                let src = read_source(job.path) ?? continue
+                let t = parse(job.lang, move src, [])
+                if t.nodes.len() > 0 { outline_file(p, a, langs, job.path, t, printed, mut out) }
+            }
+            true
+        }
+        std.sync.Channel.release(move jobs)
+    }
+    let any = std.sync.Mutex.into_inner(move printed)
+    let _ = try std.sys.Stdio.write_out(if a.json is .Some(style) { match style { .Stream => "", _ => if any { "]\n" } else { "[]\n" } } } else if any { "" } else { "nothing found\n" })
+    0
+}

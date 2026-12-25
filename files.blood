@@ -1,0 +1,159 @@
+namespace bdtg
+
+/// Language id for a name or alias, ignoring ASCII case.
+pub fn lang_of_name(langs: Vec<LangDef>, name: str) -> Option<u32> {
+    let want = std.text.ascii_lower_str(name)
+    for i in 0..langs.len() {
+        if std.text.ascii_lower_str(langs[i].name) == want { return .Some(i.to_u32()) }
+        for a in langs[i].aliases { if a == want { return .Some(i.to_u32()) } }
+    }
+    .None
+}
+
+/// Language id for a path's extension, or `.None` when no language claims it.
+pub fn lang_of_path(langs: Vec<LangDef>, path: str) -> Option<u32> {
+    let b = std.bytes.of_str(path)
+    let base = b.len()
+    while base > 0 && b[base - 1] != '/' { base -= 1 }
+    for i in 0..langs.len() { for g in langs[i].globs { if walk.glob_at_bytes_with(g, b[base..b.len()], walk.GlobOptions {}) { return .Some(i.to_u32()) } } }
+    let dot = b.len()
+    while dot > 0 && b[dot - 1] != '.' && b[dot - 1] != '/' { dot -= 1 }
+    if dot == 0 || b[dot - 1] == '/' { return .None }
+    let ext = b[dot..b.len()]
+    for i in 0..langs.len() {
+        for e in langs[i].extensions { if std.slice.eq(std.bytes.of_str(e), ext) { return .Some(i.to_u32()) } }
+    }
+    .None
+}
+
+/// `--globs`: the last matching glob decides. With any positive glob, unmatched files are skipped.
+pub fn globs_allow(globs: Vec<walk.Glob>, rel: str) -> bool {
+    let i = globs.len()
+    let positive = false
+    while i > 0 {
+        i -= 1
+        if !globs[i].negated { positive = true }
+        if glob_hits(globs[i], rel) { return !globs[i].negated }
+    }
+    !positive
+}
+
+/// Gitignore-style: a glob that matches a directory covers everything below it.
+priv fn glob_hits(g: walk.Glob, rel: str) -> bool {
+    if g.matches(rel, .File) { return true }
+    let b = std.bytes.of_str(rel)
+    for i in 1..b.len() { if b[i] == '/' && g.matches(std.text.from_utf8_slice(b[0..i]) ?? "", .Dir) { return true } }
+    false
+}
+
+pub struct Input {
+    pub paths: Vec<str>
+    pub globs: Vec<walk.Glob>
+    pub no_ignore: Vec<str>
+    pub threads: u64
+    pub stdin: bool
+}
+
+/// A file to search and the language its extension maps to.
+pub struct Job { pub path: str, pub lang: u32 }
+
+/// Send every file under the input paths whose language is marked in `wanted`, as it is discovered.
+/// Paths that do not exist are reported and skipped.
+pub fn send_jobs(input: Input, langs: Vec<LangDef>, wanted: Vec<bool>, global_ignore: Option<str>, jobs: std.sync.Channel<Job>) needs { std.sys.Fs, std.sys.Stdio } {
+    let roots: Vec<str> = []
+    for p in input.paths {
+        if std.sys.Fs.exists(p) ?? false { roots.push(p.clone()) } else {
+            std.sys.Stdio.eprintln("ERROR: $p: No such file or directory (os error 2)")
+        }
+    }
+    if roots.is_empty() { return }
+    let opts = walk.Options.new(roots)
+    opts.sorted = false
+    let vcs = input.no_ignore.contains("vcs")
+    opts.hidden = input.no_ignore.contains("hidden")
+    opts.enter_git = opts.hidden
+    if vcs { opts.gitignore = .Never }
+    opts.ignore.no_ignore_dot = input.no_ignore.contains("dot")
+    opts.ignore.no_ignore_exclude = vcs || input.no_ignore.contains("exclude")
+    opts.ignore.no_ignore_parent = input.no_ignore.contains("parent")
+    opts.ignore.no_ignore_global = vcs || input.no_ignore.contains("global")
+    if !opts.ignore.no_ignore_global { opts.global_ignore = global_ignore.clone() }
+    let w = walk.Walk.new(opts)
+    while w.next() is .Some(e) {
+        if !(e.kind is .File) { continue }
+        let .Some(lang) = lang_of_path(langs, e.path) else { continue }
+        if !wanted[lang.to_u64()] { continue }
+        let path = if e.path.starts_with("./") { e.path[2..e.path.len()].clone() } else { e.path.clone() }
+        if input.globs.len() > 0 && !globs_allow(input.globs, path) { continue }
+        let _ = jobs.send(Job { path: path, lang: lang })
+    }
+}
+
+/// A file's text, or `.None` for files ast-grep skips: unreadable, empty, not UTF-8, or huge.
+pub fn read_source(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let src = std.sys.Fs.read(path) ?? return .None
+    if src.is_empty() || !std.bytes.is_valid_utf8(src) { return .None }
+    if src.len() > 3_000_000 && std.bytes.count_byte(src, '\n') > 200_000 { return .None }
+    .Some(move src)
+}
+
+/// A region of a host file written in another language, as ranges for `parse`.
+pub struct Injection { pub lang: u32, pub ranges: Vec<u32> }
+
+priv fn first_of_kind(t: Tree, from: u32, end: u32, kind: u32) -> Option<u32> {
+    let i = from
+    while i < end {
+        if t.nodes[i.to_u64()].kind.to_u32() == kind { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Scripts and styles inside an HTML tree. Names in the `lang` attribute that are unknown are skipped.
+pub fn html_injections(t: Tree, langs: Vec<LangDef>) -> Vec<Injection> needs { TreeSitter } {
+    let out: Vec<Injection> = []
+    let raw = kind_of(t.lang, "raw_text")
+    let attr = kind_of(t.lang, "attribute")
+    let attr_name = kind_of(t.lang, "attribute_name")
+    let attr_value = kind_of(t.lang, "attribute_value")
+    for pass in 0..2 {
+        let host = kind_of(t.lang, if pass == 0 { "script_element" } else { "style_element" })
+        let c = Cursor.new()
+        for i in 0..t.nodes.len() {
+            let n = t.nodes[i]
+            if n.kind.to_u32() != host { continue }
+            let name = if pass == 0 { "js" } else { "css" }
+            let k = i.to_u32() + 1
+            while first_of_kind(t, k, n.next, attr) is .Some(a) {
+                let end = t.nodes[a.to_u64()].next
+                k = end
+                let .Some(an) = first_of_kind(t, a, end, attr_name) else { continue }
+                if !std.slice.eq(t.text(an), std.bytes.of_str("lang")) { continue }
+                let .Some(av) = first_of_kind(t, a, end, attr_value) else { continue }
+                name = std.text.from_utf8_slice(t.text(av)) ?? ""
+                break
+            }
+            let .Some(lang) = lang_of_name(langs, name) else { continue }
+            let child = i.to_u32() + 1
+            while child < n.next && t.nodes[child.to_u64()].kind.to_u32() != raw { child = t.nodes[child.to_u64()].next }
+            if child >= n.next { continue }
+            let r = t.nodes[child.to_u64()]
+            c.seek(t.src, r.start.to_u64())
+            let row = c.line
+            let col = c.pos - c.line_start
+            c.seek(t.src, r.end.to_u64())
+            out.push(Injection { lang: lang, ranges: [r.start, r.end, row.to_u32(), col.to_u32(), c.line.to_u32(), (c.pos - c.line_start).to_u32()] })
+        }
+    }
+    out
+}
+
+/// Replace `path`'s contents atomically, keeping its permissions and writing through symlinks.
+pub fn save_file(path: str, bytes: [u8]) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    let target = path.clone()
+    for _hop in 0..40 {
+        let link = std.sys.Fs.read_link(target) ?? break
+        target = if link.starts_with("/") { link } else { std.path.join(std.path.parent(target) ?? ".", link) }
+    }
+    std.os.replace_file(target, bytes, .Synced)?
+}

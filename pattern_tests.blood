@@ -1,0 +1,46 @@
+namespace bdtg
+
+priv fn hits(lang: u32, pat: str, src: str, s: Strictness) -> str needs { TreeSitter } fails { PatternError } {
+    let names = Names { list: [] }
+    let langs = builtin_langs()
+    let p = Pattern.compile(lang, langs[lang.to_u64()].expando, pat, .None, s, mut names)?
+    let t = parse(lang, std.bytes.of_str(src), [])
+    let out = ""
+    p.each(t) { i, e =>
+        out.push(std.text.from_utf8_slice(t.text(i)) ?? "?")
+        for b in e.bound {
+            out.push(" ${names.list[b.name.to_u64()]}=")
+            let n = b.first
+            for _k in 0..b.count { out.push("[${std.text.from_utf8_slice(t.text(n)) ?? "?"}]"); n = t.nodes[n.to_u64()].next }
+        }
+        out.push(";")
+    }
+    out
+}
+
+priv fn lang_id(name: str) -> u32 {
+    let l = builtin_langs()
+    for i in 0..l.len() { if l[i].name == name { return i.to_u32() } }
+    std.u32.MAX
+}
+
+test "pattern matching" {
+    provide { TreeSitter } {
+        let ts = lang_id("TypeScript")
+        let py = lang_id("Python")
+        assert hits(ts, "foo($$A)", "foo(1); foo(1, 2); bar(3)", .Smart)? == "foo(1) A=[1];"
+        assert hits(ts, "$$A == $$A", "a == a; a == b; f(1) == f( 1 )", .Smart)? == "a == a A=[a] A=[a];f(1) == f( 1 ) A=[f(1)] A=[f( 1 )];"
+        assert hits(ts, "f($$$$$$A, 3)", "f(1, 2, 3)", .Smart)? == "f(1, 2, 3) A=[1][,][2];"
+        // Ellipses are lazy with no backtracking, so `$$B` takes the first argument. ast-grep agrees.
+        assert hits(ts, "f($$$$$$A, $$B)", "f(1, 2, 3)", .Smart)? == ""
+        assert hits(ts, "f($$$$$$)", "f(); f(1, 2)", .Smart)? == "f();f(1, 2);"
+        assert hits(ts, "foo(1)", "foo(/* c */ 1)", .Smart)? == "foo(/* c */ 1);"
+        assert hits(ts, "foo(1)", "foo(/* c */ 1)", .Ast)? == ""
+        assert hits(ts, "foo(1)", "bar(2)", .Signature)? == "bar(2);"
+        assert hits(py, "print($$X)", "print(a)\nprint(b, c)", .Smart)? == "print(a) X=[a];"
+    }
+}
+
+test "sigils" {
+    assert expand_sigils("$$A $$a $$$$$$ $$$$B", "µ") == "µA $$a µµµ µµB"
+}

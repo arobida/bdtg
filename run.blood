@@ -1,0 +1,260 @@
+namespace bdtg
+
+pub enum Output { Text, Files, Json(JsonStyle) }
+
+pub struct RunArgs {
+    pub pattern: str
+    pub kind: Option<str>
+    pub selector: Option<str>
+    pub strictness: Strictness
+    pub rewrite: Option<str>
+    pub lang: Option<str>
+    pub input: Input
+    pub output: Output
+    pub update_all: bool
+    pub interactive: bool
+    pub debug: Option<DebugFormat>
+    pub config: Option<str>
+    pub allow_native: Option<bool>
+    pub heading: bool
+    pub color: bool
+    pub before: u64
+    pub after: u64
+}
+
+/// Shared by the workers: whether anything was printed, and how many edits were written.
+priv struct Progress { pub printed: bool, pub applied: u64, pub session: Session }
+
+/// What `run` looks for in one language: a pattern, or a `--kind` selector.
+pub struct Query { pub pattern: Option<Pattern>, pub set: Option<RuleSet>, pub root: u32 }
+
+/// Every match of `q` in preorder. Captures are kept only when something will read them.
+pub fn find_all(q: Query, t: Tree, template: Option<Template>, keep_env: bool) -> Vec<Found> {
+    let out: Vec<Found> = []
+    if q.set is .Some(rs) {
+        let e = Env.new()
+        for i in 0..t.nodes.len() {
+            if rs.matches(q.root, t, i.to_u32(), mut e).is_some() {
+                let n = t.nodes[i]
+                let edits: Vec<Edit> = []
+                if template is .Some(fix) { edits.push(Edit { title: .None, start: n.start, end: n.end, text: fix.render(t, e, n.start) }) }
+                out.push(Found { node: i.to_u32(), start: n.start, end: n.end, env: if keep_env { e.clone() } else { Env.new() }, edits: move edits, labels: [], message: "" })
+            }
+            e.rollback(Mark { bound: 0, labels: 0, end: 0 })
+        }
+    }
+    let .Some(p) = q.pattern else { return out }
+    p.each(t) { i, e =>
+        let n = t.nodes[i.to_u64()]
+        let edits: Vec<Edit> = []
+        if template is .Some(fix) {
+            edits.push(Edit { title: .None, start: n.start, end: p.match_end(t, i) ?? n.end, text: fix.render(t, e, n.start) })
+        }
+        out.push(Found { node: i, start: n.start, end: n.end, env: if keep_env { e.clone() } else { Env.new() }, edits: move edits, labels: [], message: "" })
+    }
+    out
+}
+
+priv fn print_found(mut out: std.bytes.Bytes, a: RunArgs, ink: Paint, path: str, t: Tree, langs: Vec<LangDef>, names: Names, found: Vec<Found>) {
+    match a.output {
+        .Files => print_path(mut out, ink, path),
+        .Json(style) => print_json(mut out, style, path, t, langs[t.lang.to_u64()].name, names, found, .None, a.before, a.after),
+        .Text => {
+            if a.rewrite.is_some() {
+                let next = std.bytes.Bytes.with_capacity(t.src.len())
+                let _ = apply_edits(t.src, found, mut next)
+                print_path(mut out, ink, path)
+                print_diff(mut out, ink, t.src, next, if a.before == 0 { 3 } else { a.before })
+            } else {
+                print_matches(mut out, ink, a.heading, path, t, found, a.before, a.after)
+            }
+        },
+    }
+}
+
+priv fn may_match(q: Query, src: [u8]) -> bool {
+    let .Some(p) = q.pattern else { return true }
+    let lit = p.literal()
+    lit.len() == 0 || std.bytes.find(src, 0, src.len(), lit) < src.len()
+}
+
+/// Write one file's output under the lock, so files never interleave.
+priv fn emit(progress: std.sync.Mutex<Progress>, a: RunArgs, out: std.bytes.Bytes) needs { std.sys.Stdio } {
+    progress.with { mut s =>
+        if a.output is .Json(style) { let _ = try std.sys.Stdio.write_out(json_separator(style, !s.printed)) }
+        s.printed = true
+        let _ = try std.sys.Stdio.write_out(out)
+    }
+}
+
+/// The `run` command. Returns the exit status.
+pub fn run(a: RunArgs, langs: Vec<LangDef>) -> u8 needs { TreeSitter, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let names = Names { list: [] }
+    let only: Option<u32> = .None
+    if a.lang is .Some(name) {
+        only = lang_of_name(langs, name)
+        if only.is_none() {
+            std.sys.Stdio.eprintln("error: invalid value '$name' for '--lang <LANG>': $name is not supported!\n\nFor more information, try '--help'.")
+            return 2
+        }
+    }
+    if a.input.stdin && only.is_none() {
+        std.sys.Stdio.eprintln("Error: Language must be specified for code from StdIn.\nHelp: Please use `--lang` to specify the code language.\nSee also: https://ast-grep.github.io/guide/tooling-overview.html#parse-code-from-stdin\n")
+        return 3
+    }
+    // One pattern per language; a language that cannot parse the pattern is simply not searched.
+    let patterns: Vec<Option<Query>> = []
+    for i in 0..langs.len() {
+        if only is .Some(l) && l.to_u64() != i { patterns.push(.None); continue }
+        if a.kind is .Some(k) {
+            let rs = RuleSet.new(i.to_u32(), langs[i].expando)
+            match try rs.selector(k) {
+                .Ok(root) => { patterns.push(.Some(Query { pattern: .None, root: root, set: .Some(move rs) })) }
+                .Err(e) => {
+                    if only.is_some() {
+                        (Failure { title: "Cannot parse kind as a valid selector.", help: "Please refer to ast-grep's ESQuery selector guide.", link: "/reference/rule/esquery.html", chain: e.chain, code: 8 }).print()
+                        return 8
+                    }
+                    patterns.push(.None)
+                }
+            }
+            continue
+        }
+        let r = try Pattern.compile(i.to_u32(), langs[i].expando, a.pattern, a.selector, a.strictness, mut names)
+        match move r {
+            .Ok(p) => { patterns.push(.Some(Query { pattern: .Some(move p), set: .None, root: 0 })) }
+            .Err(e) => {
+                if only.is_some() {
+                    std.sys.Stdio.eprintln("Error: Cannot parse query as a valid pattern.\nHelp: The pattern either fails to parse or contains error. Please refer to pattern syntax guide.\nSee also: https://ast-grep.github.io/guide/pattern-syntax.html\n\n✖ Caused by\n╰▻ ${e.message()}\n")
+                    return 8
+                }
+                patterns.push(.None)
+            }
+        }
+    }
+    if a.debug is .Some(f) {
+        if only is .Some(l) { if patterns[l.to_u64()] is .Some(q) { if q.pattern is .Some(p) { std.sys.Stdio.eprintln(debug_query(f, a.pattern, p, names, l, a.color)) } } }
+    }
+    let template: Option<Template> = if a.rewrite is .Some(fix) { .Some(Template.compile(fix, mut names)) } else { .None }
+    let keep_env = a.output is .Json(_)
+    let ink = Paint.new(a.color)
+    let inner: Vec<Vec<u32>> = []
+    for h in 0..langs.len() {
+        let mine: Vec<u32> = []
+        // Without --lang, ast-grep skips a host whose own language rejects the query.
+        if only.is_none() && patterns[h].is_none() { inner.push(mine); continue }
+        for l in injected_langs(langs, h) { if l.to_u64() != h && patterns[l.to_u64()].is_some() { mine.push(l) } }
+        inner.push(mine)
+    }
+    let editor = std.sys.Env.var("EDITOR") ?? "vim"
+    let progress = std.sync.Mutex.new(Progress { printed: false, applied: 0, session: Session { all: false, quit: false, editor: editor } })
+    if a.output is .Json(style) && style != .Stream { let _ = try std.sys.Stdio.write_out("[") }
+
+    if a.input.stdin {
+        let lang = only ?? 0
+        let src = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()
+        if patterns[lang.to_u64()] is .Some(p) {
+            let t = parse(lang, std.bytes.Bytes.into_vec(move src), [])
+            let found = find_all(p, t, template, keep_env)
+            if found.len() > 0 {
+                let out = std.bytes.Bytes.new()
+                if a.update_all && a.rewrite.is_some() {
+                    let _ = apply_edits(t.src, found, mut out)
+                    out.push_byte('\n')
+                } else { print_found(mut out, a, ink, "STDIN", t, langs, names, found) }
+                emit(progress, a, out)
+            }
+        }
+    } else {
+        // Files that can embed a searched language are searched too, such as scripts in HTML.
+        let wanted = Vec.filled<bool>(langs.len(), false)
+        for i in 0..langs.len() {
+            wanted[i] = patterns[i].is_some() || inner[i].len() > 0
+        }
+        let global_ignore = walk.resolve_global_ignore_env()
+        let jobs = std.sync.Channel.unbounded<Job>()
+        let threads = if a.input.threads == 0 { std.num.min(std.os.cpu_count(), 12) } else { a.input.threads }
+        let _ = std.tasks.run_workers<bool>(threads) { w =>
+            // One worker walks the tree while the rest search what it has found, then it joins them.
+            if w == 0 { send_jobs(a.input, langs, wanted, global_ignore, jobs); jobs.close() }
+            let out = std.bytes.Bytes.new()
+            loop {
+                let job = jobs.recv() ?? break
+                search_file(job, a, langs, patterns, names, template, keep_env, ink, inner, progress, mut out)
+            }
+            true
+        }
+        std.sync.Channel.release(move jobs)
+    }
+
+    let done = std.sync.Mutex.into_inner(move progress)
+    if a.output is .Json(style) && style != .Stream {
+        let _ = try std.sys.Stdio.write_out(if done.printed && style == .Pretty { "\n]\n" } else { "]\n" })
+    }
+    if done.applied > 0 { std.sys.Stdio.eprintln("Applied ${done.applied} changes") }
+    if done.printed { return 0 }
+    if only is .Some(l) && patterns[l.to_u64()] is .Some(q) && q.pattern is .Some(p) && p.goals[0].kind == 65535 && p.goals[0].tag is .Terminal | .Internal {
+        std.sys.Stdio.eprintln("Warning: Pattern contains an ERROR node and may cause unexpected results.\nHelp: ast-grep parsed the pattern but it matched nothing in this run. Try using playground to refine the pattern.\nSee also: https://ast-grep.github.io/playground.html\n")
+        return 0
+    }
+    1
+}
+
+priv fn search_file(
+    job: Job, a: RunArgs, langs: Vec<LangDef>, patterns: Vec<Option<Query>>, names: Names, template: Option<Template>,
+    keep_env: bool, ink: Paint, inner: Vec<Vec<u32>>, progress: std.sync.Mutex<Progress>, mut out: std.bytes.Bytes,
+) needs { TreeSitter, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    // Interactive rewrites collect a file's findings first, like --update-all.
+    let hold = a.update_all || (a.interactive && a.rewrite.is_some())
+    if a.interactive { let stop = false; progress.with { mut s => stop = s.session.quit }; if stop { return } }
+    let .Some(src) = read_source(job.path) else { return }
+    let host_hits = if patterns[job.lang.to_u64()] is .Some(p) { may_match(p, src) } else { false }
+    let embeds = false
+    for l in inner[job.lang.to_u64()] { if patterns[l.to_u64()] is .Some(p) { if may_match(p, src) { embeds = true } } }
+    if !embeds && !host_hits { return }
+    let t = parse(job.lang, move src, [])
+    if t.nodes.is_empty() { return }
+    let all: Vec<Found> = []
+    if host_hits && patterns[job.lang.to_u64()] is .Some(p) {
+        all = find_all(p, t, template, keep_env)
+        if all.len() > 0 && !hold {
+            out.clear()
+            print_found(mut out, a, ink, job.path, t, langs, names, all)
+            emit(progress, a, out)
+        }
+    }
+    if embeds {
+        for inj in injections_in(t, langs) {
+            let .Some(p) = patterns[inj.lang.to_u64()] else { continue }
+            if inj.lang == job.lang || !may_match(p, t.src) { continue }
+            let sub = parse(inj.lang, t.src.clone(), inj.ranges)
+            if sub.nodes.is_empty() { continue }
+            let found = find_all(p, sub, template, keep_env)
+            if found.is_empty() { continue }
+            if hold { for f in found { all.push(f.clone()) }; continue }
+            out.clear()
+            print_found(mut out, a, ink, job.path, sub, langs, names, found)
+            emit(progress, a, out)
+        }
+    }
+    if !hold {
+        if a.interactive && all.len() > 0 { progress.with { mut s => pause(mut s.session, job.path, 0) } }
+        return
+    }
+    if all.is_empty() { return }
+    // All regions of a file are rewritten in one pass, so edits in one never undo another's.
+    all.sort_by { x, y => x.start.cmp(y.start) }
+    if a.interactive {
+        let titles = Vec.filled<str>(all.len(), "")
+        let kept: Vec<Found> = []
+        progress.with { mut s => s.printed = true; kept = choose(mut s.session, ink, job.path, t, all, titles, if a.before == 0 { 3 } else { a.before }) }
+        if kept.is_empty() { return }
+        all = kept
+    }
+    let new = std.bytes.Bytes.with_capacity(t.src.len())
+    let n = apply_edits(t.src, all, mut new)
+    let saved = try save_file(job.path, new)
+    if saved.is_err() { std.sys.Stdio.eprintln("Error: Cannot rewrite file ${job.path}\nHelp: Fail to apply fix to the file. Skip to next file") }
+    let ok = saved.is_ok()
+    progress.with { mut s => s.printed = true; if ok { s.applied += n } }
+}

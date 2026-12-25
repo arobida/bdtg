@@ -1,0 +1,396 @@
+namespace bdtg
+
+priv const HELP: str = """
+Search and rewrite code by syntax tree. A Blood port of ast-grep.
+
+Usage: bdtg [run] -p <PATTERN> [OPTIONS] [PATHS]...
+       bdtg scan [-r <RULE_FILE> | --inline-rules <YAML>] [OPTIONS] [PATHS]...
+       bdtg test [-f <REGEX>] [-U] [--skip-snapshot-tests]
+       bdtg new <project|rule|test|util> [NAME] [--lang LANG]
+       bdtg outline [--items <ITEMS>] [--view <VIEW>] [--type <TYPES>] [--match <REGEX>] [PATHS]...
+       bdtg lsp [-c <FILE>]
+       bdtg completions <bash|zsh|fish>
+
+Options for run:
+
+  -p, --pattern <PATTERN>    AST pattern to match, such as 'foo($$A)'
+  -k, --kind <KIND>          Match by node kind or selector, instead of a pattern
+      --selector <KIND>      Match only this node kind inside the pattern
+      --strictness <LEVEL>   cst, smart (default), ast, relaxed, signature, template
+  -r, --rewrite <FIX>        Replacement for each match
+  -l, --lang <LANG>          Language of the pattern (default: from file extensions)
+  -i, --interactive          Review each rewrite before applying it
+  -U, --update-all           Write rewrites to disk
+      --json[=<STYLE>]       pretty (default), stream, compact
+      --files-with-matches   Print only paths
+  -A, --after <NUM>          Lines of context after each match
+  -B, --before <NUM>         Lines of context before each match
+  -C, --context <NUM>        Lines of context on both sides
+      --heading <WHEN>       auto, always, never
+      --color <WHEN>         auto, always, ansi, never
+      --globs <GLOB>         Include, or exclude with a leading !, matching paths
+      --no-ignore <TYPE>     hidden, dot, exclude, global, parent, vcs
+      --debug-query[=<FMT>]  Show the parsed query: pattern, ast, cst, sexp (needs --lang)
+      --custom-languages <P> allow or ignore native grammars from sgconfig.yml
+      --stdin                Read code from standard input
+  -j, --threads <NUM>        Worker threads (default: one per core, at most 12)
+  -h, --help                 Print this help
+
+More options for scan:
+  -c, --config <FILE>        Project configuration (default: sgconfig.yml here or above)
+      --filter <REGEX>       Only run rules whose id matches
+      --error[=<ID>]         Set severity; also --warning, --info, --hint, --off
+      --min-severity <LEVEL> Skip rules below this severity
+      --report-style <STYLE> rich (default), medium, short
+      --format <FORMAT>      github, sarif
+      --include-metadata     Add rule metadata to JSON
+      --max-results <NUM>    Stop after this many findings
+"""
+
+pub struct BadUsage { pub msg: str }
+
+/// Splits argv into flags and values. Accepts `--name value`, `--name=value`, `-n value` and `-nvalue`.
+priv struct Argv { pub args: Vec<str>, pub at: u64, pub inline: Option<str> }
+
+priv fn Argv.value(mut v: Argv, flag: str) -> str fails { BadUsage } {
+    if v.inline is .Some(s) { let out = s.clone(); v.inline = .None; return out }
+    if v.at >= v.args.len() { fail BadUsage { msg: "a value is required for '$flag' but none was supplied" } }
+    v.at += 1
+    v.args[v.at - 1].clone()
+}
+
+priv fn Argv.number(mut v: Argv, flag: str) -> u64 fails { BadUsage } {
+    let s = v.value(flag)?
+    std.num.parse_u64(s) ?? fail BadUsage { msg: "invalid value '$s' for '$flag <NUM>': invalid digit found in string" }
+}
+
+/// Split `--name=value` or `-nvalue`, keeping the value for `Argv.value`.
+priv fn Argv.split(mut v: Argv, arg: str) -> str {
+    if arg.starts_with("--") {
+        let eq = arg.find("=") ?? return arg.clone()
+        v.inline = .Some(arg[eq + 1..arg.len()].clone())
+        return arg[0..eq].clone()
+    }
+    if arg.len() <= 2 { return arg.clone() }
+    v.inline = .Some((if arg.byte(2) == '=' { arg[3..arg.len()] } else { arg[2..arg.len()] }).clone())
+    arg[0..2].clone()
+}
+
+/// Handle the options every searching command takes. False when `flag` is not one of them.
+priv fn Argv.shared(mut v: Argv, flag: str, mut input: Input) -> bool fails { BadUsage } {
+    match flag {
+        "--globs" => { input.globs.push(walk.Glob.parse(v.value(flag)?)) }
+        "--no-ignore" => {
+            let s = v.value(flag)?
+            if !(s is "hidden" | "dot" | "exclude" | "global" | "parent" | "vcs") { fail BadUsage { msg: "invalid value '$s' for '--no-ignore <FILE_TYPE>'" } }
+            input.no_ignore.push(s)
+        }
+        "--stdin" => { input.stdin = true }
+        "-j" | "--threads" => { input.threads = v.number(flag)? }
+        _ => { return false }
+    }
+    true
+}
+
+/// `--custom-languages`: whether to load native grammars named in the configuration.
+priv fn Argv.native(mut v: Argv) -> bool fails { BadUsage } {
+    match v.value("--custom-languages")? {
+        "allow" => true,
+        "ignore" => false,
+        s => fail BadUsage { msg: "invalid value '$s' for '--custom-languages <CUSTOM_LANGUAGES>'\n  [possible values: allow, ignore]\n  tip: use ast-grep's `trust` and `revoke` to remember a project; bdtg honours them" },
+    }
+}
+
+priv fn Argv.json_style(mut v: Argv) -> JsonStyle fails { BadUsage } {
+    let s = if v.inline.is_some() { v.value("--json")? } else { "pretty" }
+    match s {
+        "pretty" => .Pretty,
+        "stream" => .Stream,
+        "compact" => .Compact,
+        _ => fail BadUsage { msg: "invalid value '$s' for '--json[=<STYLE>]'\n  [possible values: pretty, stream, compact]" },
+    }
+}
+
+priv fn wants(when: str, flag: str, auto: bool) -> bool fails { BadUsage } {
+    match when {
+        "auto" => auto,
+        "always" | "ansi" => true,
+        "never" => false,
+        _ => fail BadUsage { msg: "invalid value '$when' for '$flag <WHEN>'" },
+    }
+}
+
+pub fn parse_args(args: Vec<str>, tty: bool, color_env: bool) -> RunArgs fails { BadUsage } {
+    let v = Argv { args: args.clone(), at: 0, inline: .None }
+    if args.len() > 0 && args[0] == "run" { v.at = 1 }
+    let pattern: Option<str> = .None
+    let context: u64 = 0
+    let heading = "auto"
+    let color = "auto"
+    let a = RunArgs {
+        pattern: "", kind: .None, selector: .None, strictness: .Smart, rewrite: .None, lang: .None,
+        input: Input { paths: [], globs: [], no_ignore: [], threads: 0, stdin: false },
+        output: .Text, update_all: false, interactive: false, debug: .None, config: .None, allow_native: .None, heading: false, color: false, before: 0, after: 0,
+    }
+    let literal = false
+    while v.at < v.args.len() {
+        let arg = v.args[v.at].clone()
+        v.at += 1
+        if literal || !arg.starts_with("-") || arg == "-" { a.input.paths.push(arg); continue }
+        if arg == "--" { literal = true; continue }
+        let flag = v.split(arg)
+        if v.shared(flag, mut a.input)? { continue }
+        match flag {
+            "-p" | "--pattern" => { pattern = .Some(v.value(flag)?) }
+            "-c" | "--config" => { a.config = .Some(v.value(flag)?) }
+            "--custom-languages" => { a.allow_native = .Some(v.native()?) }
+            "--debug-query" => {
+                let s = if v.inline.is_some() { v.value(flag)? } else { "pattern" }
+                a.debug = .Some(match s { "pattern" => .Pattern, "ast" => .Ast, "cst" => .Cst, "sexp" => .Sexp, _ => fail BadUsage { msg: "invalid value '$s' for '--debug-query[=<format>]'\n  [possible values: pattern, ast, cst, sexp]" } })
+            }
+            "-k" | "--kind" => { a.kind = .Some(v.value(flag)?) }
+            "--selector" => { a.selector = .Some(v.value(flag)?) }
+            "--strictness" => {
+                let s = v.value(flag)?
+                a.strictness = Strictness.parse(s) ?? fail BadUsage { msg: "invalid value '$s' for '--strictness <STRICTNESS>'" }
+            }
+            "-r" | "--rewrite" => { a.rewrite = .Some(v.value(flag)?) }
+            "-l" | "--lang" => { a.lang = .Some(v.value(flag)?) }
+            "-U" | "--update-all" => { a.update_all = true }
+            "-i" | "--interactive" => { a.interactive = true }
+            "--files-with-matches" => { a.output = .Files }
+            "--json" => { a.output = .Json(v.json_style()?) }
+            "-A" | "--after" => { a.after = v.number(flag)? }
+            "-B" | "--before" => { a.before = v.number(flag)? }
+            "-C" | "--context" => { context = v.number(flag)? }
+            "--heading" => { heading = v.value(flag)? }
+            "--color" => { color = v.value(flag)? }
+            _ => fail BadUsage { msg: "unexpected argument '$flag' found" },
+        }
+        if v.inline.is_some() { fail BadUsage { msg: "unexpected value for '$flag'" } }
+    }
+    if pattern.is_some() && a.kind.is_some() { fail BadUsage { msg: "the argument '--pattern <PATTERN>' cannot be used with '--kind <KIND>'" } }
+    a.pattern = if a.kind.is_some() { "" } else { pattern ?? fail BadUsage { msg: "the following required arguments were not provided:\n  --pattern <PATTERN>" } }
+    if a.update_all && a.rewrite.is_none() { fail BadUsage { msg: "the following required arguments were not provided:\n  --rewrite <FIX>" } }
+    if a.update_all && !(a.output is .Text) { a.update_all = false }
+    if a.interactive && (a.input.stdin || !(a.output is .Text)) { fail BadUsage { msg: "the argument '--interactive' cannot be used with '--stdin' or structured output" } }
+    if a.update_all { a.interactive = false }
+    if a.interactive { a.input.threads = 1 }
+    if context > 0 { a.before = context; a.after = context }
+    if a.input.paths.is_empty() { a.input.paths.push(".") }
+    a.heading = wants(heading, "--heading", tty)?
+    a.color = wants(color, "--color", tty && color_env)?
+    a
+}
+
+/// Read `--name[=ID]` severity flags; without an id the severity applies to every rule.
+priv fn parse_scan(args: Vec<str>, tty: bool, color_env: bool) -> ScanArgs fails { BadUsage } {
+    let v = Argv { args: args.clone(), at: 1, inline: .None }
+    let context: u64 = 0
+    let color = "auto"
+    let report: Report = .Rich
+    let a = ScanArgs {
+        rule: .None, inline_rules: .None, config: .None, allow_native: .None, overrides: Overrides { by_id: [], filter: .None, min: .Off },
+        input: Input { paths: [], globs: [], no_ignore: [], threads: 0, stdin: false }, interactive: false,
+        output: .Text(.Rich), include_metadata: false, update_all: false, color: false, before: 0, after: 0, max_results: .None,
+    }
+    let literal = false
+    while v.at < v.args.len() {
+        let arg = v.args[v.at].clone()
+        v.at += 1
+        if literal || !arg.starts_with("-") || arg == "-" { a.input.paths.push(arg); continue }
+        if arg == "--" { literal = true; continue }
+        let flag = v.split(arg)
+        if v.shared(flag, mut a.input)? { continue }
+        match flag {
+            "-r" | "--rule" => { a.rule = .Some(v.value(flag)?) }
+            "--inline-rules" => { a.inline_rules = .Some(v.value(flag)?) }
+            "-c" | "--config" => { a.config = .Some(v.value(flag)?) }
+            "--custom-languages" => { a.allow_native = .Some(v.native()?) }
+            "--filter" => { a.overrides.filter = .Some(v.value(flag)?) }
+            "--error" | "--warning" | "--info" | "--hint" | "--off" => {
+                let id = if v.inline.is_some() { v.value(flag)? } else { "" }
+                a.overrides.by_id.push((id, parse_severity(flag[2..flag.len()]) ?? .Hint))
+            }
+            "--min-severity" => { let s = v.value(flag)?; a.overrides.min = parse_severity(s) ?? fail BadUsage { msg: "invalid value '$s' for '--min-severity <SEVERITY>'" } }
+            "--format" => {
+                let s = v.value(flag)?
+                a.output = match s { "github" => .Github, "sarif" => .Sarif, _ => fail BadUsage { msg: "invalid value '$s' for '--format <FORMAT>'\n  [possible values: github, sarif]" } }
+            }
+            "--report-style" => {
+                let s = v.value(flag)?
+                report = match s { "rich" => .Rich, "medium" => .Medium, "short" => .Short, _ => fail BadUsage { msg: "invalid value '$s' for '--report-style <REPORT_STYLE>'\n  [possible values: rich, medium, short]" } }
+            }
+            "--include-metadata" => { a.include_metadata = true }
+            "--max-results" => { a.max_results = .Some(v.number(flag)?) }
+            "-U" | "--update-all" => { a.update_all = true }
+            "-i" | "--interactive" => { a.interactive = true }
+            "--files-with-matches" => { a.output = .Files }
+            "--json" => { a.output = .Json(v.json_style()?) }
+            "-A" | "--after" => { a.after = v.number(flag)? }
+            "-B" | "--before" => { a.before = v.number(flag)? }
+            "-C" | "--context" => { context = v.number(flag)? }
+            "--color" => { color = v.value(flag)? }
+            _ => { fail BadUsage { msg: "unexpected argument '$flag' found" } }
+        }
+        if v.inline.is_some() { fail BadUsage { msg: "unexpected value for '$flag'" } }
+    }
+    if a.output is .Text(_) { a.output = .Text(report) } else { a.update_all = false }
+    if a.interactive && (a.input.stdin || !(a.output is .Text(_))) { fail BadUsage { msg: "the argument '--interactive' cannot be used with '--stdin' or structured output" } }
+    if a.update_all { a.interactive = false }
+    if a.interactive { a.input.threads = 1 }
+    if context > 0 { a.before = context; a.after = context }
+    if a.input.paths.is_empty() { a.input.paths.push(".") }
+    a.color = wants(color, "--color", tty && color_env)?
+    a
+}
+
+priv fn parse_test(args: Vec<str>, tty: bool, color_env: bool) -> TestArgs fails { BadUsage } {
+    let v = Argv { args: args.clone(), at: 1, inline: .None }
+    let a = TestArgs { config: .None, allow_native: .None, test_dir: .None, snapshot_dir: .None, skip_snapshots: false, update_all: false, filter: .None, include_off: false, color: tty && color_env }
+    while v.at < v.args.len() {
+        let flag = v.args[v.at].clone()
+        v.at += 1
+        if flag.starts_with("-") { flag = v.split(flag) }
+        match flag {
+            "-c" | "--config" => { a.config = .Some(v.value(flag)?) }
+            "--custom-languages" => { a.allow_native = .Some(v.native()?) }
+            "-t" | "--test-dir" => { a.test_dir = .Some(v.value(flag)?) }
+            "--snapshot-dir" => { a.snapshot_dir = .Some(v.value(flag)?) }
+            "--skip-snapshot-tests" => { a.skip_snapshots = true }
+            "-U" | "--update-all" => { a.update_all = true }
+            "-f" | "--filter" => { a.filter = .Some(v.value(flag)?) }
+            "--include-off" => { a.include_off = true }
+            "--color" => { a.color = wants(v.value(flag)?, "--color", tty && color_env)? }
+            _ => { fail BadUsage { msg: "unexpected argument '$flag' found" } }
+        }
+        if v.inline.is_some() { fail BadUsage { msg: "unexpected value for '$flag'" } }
+    }
+    if a.skip_snapshots && a.update_all { fail BadUsage { msg: "the argument '--skip-snapshot-tests' cannot be used with '--update-all'" } }
+    a
+}
+
+priv fn parse_outline(args: Vec<str>, tty: bool, color_env: bool) -> OutlineArgs fails { BadUsage } {
+    let v = Argv { args: args.clone(), at: 1, inline: .None }
+    let a = OutlineArgs {
+        lang: .None, json: .None, color: tty && color_env, items: .Auto, view: .Auto, types: .None, filter: .None, pub_members: false, rules: [], no_default: false,
+        config: .None, allow_native: .None, input: Input { paths: [], globs: [], no_ignore: [], threads: 0, stdin: false },
+    }
+    while v.at < v.args.len() {
+        let arg = v.args[v.at].clone()
+        v.at += 1
+        if !arg.starts_with("-") { a.input.paths.push(arg); continue }
+        let flag = v.split(arg)
+        if v.shared(flag, mut a.input)? { continue }
+        match flag {
+            "-l" | "--lang" => { a.lang = .Some(v.value(flag)?) }
+            "--json" => { a.json = .Some(v.json_style()?) }
+            "--color" => { a.color = wants(v.value(flag)?, "--color", tty && color_env)? }
+            "--type" => { a.types = .Some(v.value(flag)?) }
+            "--match" => { a.filter = .Some(v.value(flag)?) }
+            "--pub-members" => { a.pub_members = true }
+            "--outline-rules" => { a.rules.push(v.value(flag)?) }
+            "--no-default-outline-rules" => { a.no_default = true }
+            "-c" | "--config" => { a.config = .Some(v.value(flag)?) }
+            "--custom-languages" => { a.allow_native = .Some(v.native()?) }
+            "--items" => {
+                let s = v.value(flag)?
+                a.items = match s { "auto" => .Auto, "structure" => .Structure, "exports" => .Exports, "imports" => .Imports, "all" => .All, _ => fail BadUsage { msg: "invalid value '$s' for '--items <ITEMS>'\n  [possible values: auto, structure, exports, imports, all]" } }
+            }
+            "--view" => {
+                let s = v.value(flag)?
+                a.view = match s { "auto" => .Auto, "names" => .Names, "signatures" => .Signatures, "digest" => .Digest, "expanded" => .Expanded, _ => fail BadUsage { msg: "invalid value '$s' for '--view <VIEW>'\n  [possible values: auto, names, signatures, digest, expanded]" } }
+            }
+            _ => { fail BadUsage { msg: "unexpected argument '$flag' found" } }
+        }
+        if v.inline.is_some() { fail BadUsage { msg: "unexpected value for '$flag'" } }
+    }
+    if a.input.paths.is_empty() { a.input.paths.push(".") }
+    a
+}
+
+/// A completion script: subcommands first, then flags and files.
+priv fn completions(shell: str) -> Option<str> {
+    let cmds = "run scan test new outline lsp completions"
+    let flags = "--pattern --kind --selector --strictness --rewrite --lang --update-all --interactive --json --files-with-matches --context --heading --color --globs --no-ignore --stdin --threads --debug-query --rule --inline-rules --config --filter --error --warning --info --hint --off --min-severity --report-style --format --include-metadata --max-results --help"
+    match shell {
+        "bash" => .Some("_bdtg() {\n  local cur=$${COMP_WORDS[COMP_CWORD]}\n  if [[ $$cur == -* ]]; then COMPREPLY=($$(compgen -W '$flags' -- \"$$cur\"))\n  elif [ $$COMP_CWORD -eq 1 ]; then COMPREPLY=($$(compgen -W '$cmds' -- \"$$cur\"))\n  else COMPREPLY=($$(compgen -f -- \"$$cur\")); fi\n}\ncomplete -o filenames -F _bdtg bdtg\n"),
+        "zsh" => .Some("#compdef bdtg\n_bdtg() {\n  if [[ $$PREFIX == -* ]]; then compadd -- $${=:-$flags}\n  elif (( CURRENT == 2 )); then compadd -- $${=:-$cmds}\n  else _files; fi\n}\ncompdef _bdtg bdtg\n"),
+        "fish" => .Some("complete -c bdtg -n __fish_use_subcommand -a '$cmds'\nfor f in $flags\n  complete -c bdtg -l (string sub -s 3 -- $$f)\nend\n"),
+        _ => .None,
+    }
+}
+
+/// `new <project|rule|test|util> [NAME] [--lang LANG]`
+priv fn run_new(args: Vec<str>, langs: Vec<LangDef>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { BadUsage, Failure } {
+    let v = Argv { args: args.clone(), at: 1, inline: .None }
+    let words: Vec<str> = []
+    let lang: Option<str> = .None
+    let config: Option<str> = .None
+    while v.at < v.args.len() {
+        let flag = v.args[v.at].clone()
+        v.at += 1
+        if !flag.starts_with("-") { words.push(flag); continue }
+        flag = v.split(flag)
+        match flag {
+            "-l" | "--lang" => { lang = .Some(v.value(flag)?) }
+            "-c" | "--config" => { config = .Some(v.value(flag)?) }
+            "-y" | "--yes" => {}
+            _ => { fail BadUsage { msg: "unexpected argument '$flag' found" } }
+        }
+    }
+    let kind = if words.is_empty() { "project" } else { words[0].clone() }
+    if !(kind is "project" | "rule" | "test" | "util") || words.len() > 2 { fail BadUsage { msg: "usage: new <project|rule|test|util> [NAME] [--lang LANG]" } }
+    new_item(kind, if words.len() > 1 { .Some(words[1].clone()) } else { .None }, lang, config, langs, cwd)?
+}
+
+pub fn main() -> u8 {
+    provide { TreeSitter, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.is_empty() || args.contains("--help") || args.contains("-h") {
+            let _ = try std.sys.Stdio.write_out(HELP)
+            return if args.is_empty() { 2 } else { 0 }
+        }
+        if args[0] == "--version" || args[0] == "-V" { let _ = try std.sys.Stdio.write_out("bdtg 0.1.0\n"); return 0 }
+        let term = std.sys.Env.var("TERM") ?? "dumb"
+        let color_env = term != "dumb" && std.sys.Env.var("NO_COLOR").is_none()
+        try {
+            let color = color_env
+            let tty = std.sys.Stdio.is_tty(1)
+            let cwd = provide { std.sys.FsSys } { std.sys.cwd() ?? "." }
+            match args[0] {
+                "scan" => { let a = parse_scan(args, tty, color)?; return scan(a, load_langs(load_project(a.config, cwd)?, a.allow_native)?, cwd)? }
+                "test" => { let a = parse_test(args, tty, color)?; return test_rules(a, load_langs(load_project(a.config, cwd)?, a.allow_native)?, cwd)? }
+                "outline" => { let a = parse_outline(args, tty, color)?; return outline(a, load_langs(load_project(a.config, cwd)?, a.allow_native)?, cwd)? }
+                "completions" => {
+                    let _ = try std.sys.Stdio.write_out(completions(if args.len() > 1 { args[1].clone() } else { "" }) ?? fail BadUsage { msg: "usage: completions <bash|zsh|fish>" })
+                    return 0
+                }
+                "lsp" => {
+                    let v = Argv { args: args.clone(), at: 1, inline: .None }
+                    let config: Option<str> = .None
+                    let native: Option<bool> = .None
+                    while v.at < v.args.len() {
+                        let flag = v.args[v.at].clone()
+                        v.at += 1
+                        flag = v.split(flag)
+                        match flag {
+                            "-c" | "--config" => { config = .Some(v.value(flag)?) }
+                            "--custom-languages" => { native = .Some(v.native()?) }
+                            _ => { fail BadUsage { msg: "unexpected argument '$flag' found" } }
+                        }
+                    }
+                    return serve_lsp(config, load_langs(load_project(config, cwd)?, native)?, cwd)?
+                }
+                "new" => { return run_new(args, builtin_langs(), cwd)? }
+                _ => {}
+            }
+            let a = parse_args(args, tty, color)?
+            if a.debug.is_some() && a.lang.is_none() { fail BadUsage { msg: "the following required arguments were not provided:\n  --lang <LANG>" } }
+            run(a, load_langs(load_project(a.config, cwd)?, a.allow_native)?)
+        } catch {
+            BadUsage { msg } => { std.sys.Stdio.eprintln("error: $msg\n\nFor more information, try '--help'."); 2 }
+            Failure { title, help, link, chain, code } => { (Failure { title, help, link, chain, code }).print(); code }
+        }
+    }
+}
