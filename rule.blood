@@ -614,10 +614,9 @@ priv fn RuleSet.match_nth(rs: RuleSet, r: u32, t: Tree, n: u32, mut e: Env) -> O
     let parent = t.nodes[n.to_u64()].parent
     if parent == NO_NODE { return .None }
     let end = t.nodes[parent.to_u64()].next
-    let before: i64 = 0
-    let total: i64 = 0
-    let found = false
-    let c = parent + 1
+    // Count only the prefix or suffix that determines this child's position.
+    let index: i64 = 0
+    let c = if rule.reverse { n } else { parent + 1 }
     while c < end {
         let hit = (t.nodes[c.to_u64()].flags & NAMED) != 0
         if hit && rule.kids.len() > 0 {
@@ -625,14 +624,14 @@ priv fn RuleSet.match_nth(rs: RuleSet, r: u32, t: Tree, n: u32, mut e: Env) -> O
             hit = rs.matches(rule.kids[0], t, c, mut e) == .Some(c)
             e.rollback(m)
         }
-        if hit {
-            if c == n { found = true; before = total }
-            total += 1
+        if hit { index += 1 }
+        if rule.step == 0 && index > rule.offset { return .None }
+        if c == n {
+            if !hit { return .None }
+            if !rule.reverse { break }
         }
         c = t.nodes[c.to_u64()].next
     }
-    if !found { return .None }
-    let index = if rule.reverse { total - before } else { before + 1 }
     let d = index - rule.offset
     let ok = if rule.step == 0 { d == 0 } else { d / rule.step >= 0 && d % rule.step == 0 }
     if !ok { return .None }
@@ -713,12 +712,11 @@ priv fn RuleSet.match_follows(rs: RuleSet, r: u32, t: Tree, n: u32, mut e: Env) 
     let rule = rs.nodes[r.to_u64()]
     let parent = t.nodes[n.to_u64()].parent
     if parent == NO_NODE { return .None }
-    // Siblings are only linked forwards, so collect them and walk back.
-    let prev: Vec<u32> = []
-    let c = parent + 1
-    while c < n { prev.push(c); c = t.nodes[c.to_u64()].next }
-    while prev.len() > 0 {
-        let p = prev.pop() ?? break
+    let p = n
+    while p > parent + 1 {
+        // In preorder the preceding node is the previous sibling's last descendant.
+        p -= 1
+        while t.nodes[p.to_u64()].parent != parent { p = t.nodes[p.to_u64()].parent }
         if rs.matches(rule.kids[0], t, p, mut e) is .Some(at) { return .Some(at) }
         if rule.stop == .Neighbor { break }
         if rule.stop == .Rule && rs.stops(rule.stop_rule, t, p, mut e) { break }

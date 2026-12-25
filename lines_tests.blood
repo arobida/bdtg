@@ -1,5 +1,20 @@
 namespace bdtg
 
+test "dense matches share a line but keep separate highlights" {
+    let t = Tree { lang: 0, src: std.bytes.of_str("x+x!\r\nx"), nodes: [] }
+    let hits: Vec<Found> = []
+    let positions: Vec<u32> = [0, 2, 6]
+    for pos in positions {
+        hits.push(Found { node: 0, start: pos, end: pos + 1, env: Env.new(), edits: [], labels: [], message: "" })
+    }
+    let ink = Paint.new(false)
+    ink.hit = "["
+    ink.reset = "]"
+    let out = std.bytes.Bytes.new()
+    print_matches(mut out, ink, false, "f", t, hits, 0, 0)
+    assert out.to_str()? == "f:1:[x]+[x]!\nf:2:[x]\n"
+}
+
 test "long cursor jumps agree with walking" {
     let text = ""
     for i in 0..400 { for _k in 0..i % 13 { text.push("é") }; text.push("\n") }

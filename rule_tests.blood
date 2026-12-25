@@ -28,6 +28,11 @@ test "rules" {
         let head = "id: t\nlanguage: ts\nmessage: \"$$A\"\n"
         assert scan_text("${head}rule: {pattern: foo($$A), inside: {kind: function_declaration, stopBy: end}}", "foo(1); function f() { foo(2) }")? == "foo(2) (2);"
         assert scan_text("${head}rule: {kind: number, nthChild: {position: 2n, reverse: true}, inside: {kind: arguments}}", "f(1, 2, 3)")? == "2 ();"
+        let seq = "a(g(1)); b(); c();"
+        assert scan_text("${head}rule: {kind: expression_statement, nthChild: 1}", seq)? == "a(g(1)); ();"
+        assert scan_text("${head}rule: {kind: expression_statement, nthChild: {position: 1, reverse: true}}", seq)? == "c(); ();"
+        assert scan_text("${head}rule: {kind: expression_statement, follows: {pattern: \"a($$A);\"}}", seq)? == "b(); (g(1));"
+        assert scan_text("${head}rule: {kind: expression_statement, follows: {pattern: \"a($$A);\", stopBy: end}}", seq)? == "b(); (g(1));c(); (g(1));"
         assert scan_text("${head}rule: {pattern: $$A + $$B}\nconstraints: {B: {regex: ^x}}", "1 + x1; 2 + y")? == "1 + x1 (1);"
         assert scan_text("${head}rule: {kind: \"call_expression > identifier\"}", "f(g(x))")? == "f ();g ();"
         // A failed branch of `any` must not leave captures behind.

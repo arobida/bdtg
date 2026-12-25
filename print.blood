@@ -110,6 +110,13 @@ pub fn print_matches(mut out: std.bytes.Bytes, p: Paint, heading: bool, path: st
         // Preorder: anything starting earlier than this is nested in a match already printed.
         if i > 0 && start < last_end { continue }
         c.seek(src, start)
+        // Without trailing context, trail_to is the current line's end. Reuse it on dense lines.
+        if i > 0 && after == 0 && end <= trail_to && c.line <= last_line {
+            block.push_bytes(src[last_end..start])
+            push_hit(mut block, p, src[start..end])
+            last_end = end
+            continue
+        }
         let a = around(src, start, end, c.line, before, after)
         if i > 0 && a.start_line <= last_line + after {
             block.push_bytes(src[last_end..start])
